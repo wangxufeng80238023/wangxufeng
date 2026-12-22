@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoEar 桌面工作副驾 · 控制台</title>
+  <style>
+    :root {
+      --bg: #090d16; --card: #111827; --border: #1f2937;
+      --text: #f3f4f6; --muted: #9ca3af; --green: #10b981;
+      --sky: #38bdf8; --amber: #f59e0b; --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      background: var(--bg); color: var(--text); padding: 24px; line-height: 1.5;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
+    h1 { font-size: 22px; margin: 0; }
+    .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #1e293b; color: var(--muted); }
+    .pill.ok { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.4); }
+    .pill.warn { background: rgba(245,158,11,.15); color: #fbbf24; border: 1px solid rgba(245,158,11,.35); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; }
+    .card h2 { font-size: 16px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+    input, select, textarea {
+      width: 100%; background: #0b1220; border: 1px solid #334155; color: var(--text);
+      border-radius: 10px; padding: 8px 11px; font-size: 14px; outline: none; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--sky); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    button {
+      background: #0284c7; color: #fff; border: none; border-radius: 10px;
+      padding: 8px 13px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    button:hover { opacity: .9; }
+    button.sec { background: #1f2937; color: #e5e7eb; }
+    button.green { background: #059669; }
+    button.danger { background: #991b1b; }
+    .list { margin-top: 10px; display: flex; flex-direction: column; gap: 7px; max-height: 250px; overflow-y: auto; }
+    .item {
+      background: #0b1220; border: 1px solid #1e293b; border-radius: 10px;
+      padding: 9px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .phone-num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #38bdf8; font-weight: 600; font-size: 15px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; background: #065f46; color: #ecfdf5;
+      padding: 10px 16px; border-radius: 10px; font-size: 13px; display: none; z-index: 99;
+    }
+    .checkline { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: #d1d5db; }
+    .checkline input { width: auto; }
+    code { background: #1e293b; padding: 2px 6px; border-radius: 6px; font-size: 12px; color: #7dd3fc; word-break: break-all; }
+    details { margin-top: 10px; }
+    summary { cursor: pointer; font-size: 13px; color: var(--sky); }
+    .login-mask {
+      position: fixed; inset: 0; background: rgba(9,13,22,.96); display: none;
+      align-items: center; justify-content: center; z-index: 200; padding: 20px;
+    }
+    .login-box {
+      width: 100%; max-width: 380px; background: var(--card); border: 1px solid #334155;
+      border-radius: 18px; padding: 24px;
+    }
+  </style>
+</head>
+<body>
+
+<div class="login-mask" id="loginMask">
+  <div class="login-box">
+    <h2 style="margin:0 0 8px">EchoEar 远程控制台登录</h2>
+    <div class="sub">该服务已开启隐私保护锁，请输入管理密码解锁电话本与模型配置。</div>
+    <label>管理密码（ADMIN_PASSWORD）</label>
+    <input id="loginPw" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()" />
+    <div class="sub" id="loginErr" style="color:#f87171;margin-top:6px"></div>
+    <button style="width:100%;margin-top:14px" onclick="doLogin()">解锁进入</button>
+  </div>
+</div>
+
+<div class="wrap" id="appWrap" style="display:none">
+  <header>
+    <div>
+      <h1>EchoEar 桌面工作副驾</h1>
+      <div class="sub" id="otaInfo">正在读取连接地址...</div>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+      <span class="pill" id="devBadge">EchoEar 等待连接</span>
+      <span class="pill ok" id="pbBadge">电话本 0 人</span>
+      <span class="pill" id="syncBadge" style="display:none"></span>
+      <button class="sec" id="logoutBtn" style="display:none;padding:4px 10px;font-size:12px" onclick="doLogout()">锁屏退出</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Card 1: Bidirectional Work Phonebook -->
+    <div class="card">
+      <h2>
+        <span>1. 工作电话本（正查号码 / 尾号反查机主）</span>
+      </h2>
+      <div class="sub">对着 EchoEar 说 <b>“查一下胡志文电话”</b>、<b>“2031 是谁”</b> 或 <b>“903室是谁”</b>，结果立刻播报+大字显示圆屏！</div>
+
+      <label>双向快查（姓名/部门/职务查号码，或分机/尾号/房间反查）</label>
+      <div class="row">
+        <input id="lookupInput" placeholder="如：胡志文 / 办公室主任 / 2031 / 3123" onkeydown="if(event.key==='Enter')runLookup(true)" />
+        <button class="green" style="flex:0 0 auto" onclick="runLookup(true)">查询并推屏</button>
+      </div>
+      <div class="sub" id="lookupOut" style="margin-top:6px"></div>
+
+      <label>添加常用工作联系人</label>
+      <div class="row">
+        <input id="cName" placeholder="姓名" style="flex:1" />
+        <input id="cPhone" placeholder="分机/手机号" style="flex:1.4" />
+        <input id="cNote" placeholder="部门/房间备注" style="flex:1" />
+        <button style="flex:0 0 auto" onclick="addContact()">添加</button>
+      </div>
+
+      <details>
+        <summary>+ 批量粘贴导入（支持单位 CSV 表格或每行：姓名, 电话, 备注）</summary>
+        <textarea id="batchTxt" rows="4" style="margin-top:6px" placeholder="可直接粘贴单位通讯录 CSV，或每行输入：&#10;胡志文, 2031, 办公室·903室"></textarea>
+        <button class="sec" style="margin-top:6px" onclick="importBatch()">一键批量导入</button>
+      </details>
+
+      <div class="row" style="margin-top:10px">
+        <input id="contactFilter" placeholder="筛选下方电话本（姓名 / 部门 / 分机号 / 房间）..." oninput="renderContacts()" />
+      </div>
+      <div class="sub" id="contactCountHint" style="margin-top:4px"></div>
+      <div class="list" id="contactList"></div>
+    </div>
+
+    <!-- Card 2: LLM + Cloud ASR/TTS + System Prompt -->
+    <div class="card">
+      <h2>
+        <span>2. 大模型 API Key 与语音引擎</span>
+        <button class="sec" onclick="testLlm()">测试大模型</button>
+      </h2>
+      <label>大模型服务商预设</label>
+      <select id="providerSelect" onchange="applyPreset()"></select>
+
+      <label>大模型 API Key</label>
+      <input id="apiKeyInput" type="password" placeholder="粘贴你的 API Key" />
+
+      <div class="row">
+        <div>
+          <label>Base URL</label>
+          <input id="baseUrlInput" />
+        </div>
+        <div>
+          <label>模型名称（Model）</label>
+          <input id="modelInput" />
+        </div>
+      </div>
+
+      <label>系统提示词（System Prompt · 决定语音风格与回复规则）</label>
+      <textarea id="sysPromptInput" rows="4" placeholder="输入自定义角色与回复要求..."></textarea>
+
+      <details>
+        <summary>▸ 云端语音识别（ASR）与播报音色（TTS）设置</summary>
+        <label>语音识别方案（远程云端推荐：硅基流动免费 SenseVoiceSmall）</label>
+        <select id="asrPresetSelect" onchange="applyAsrPreset()"></select>
+
+        <label>语音识别 API Key（如硅基流动 sk-...，仅云端语音识别需要）</label>
+        <input id="asrKeyInput" type="password" placeholder="硅基流动免费 API Key（siliconflow.cn 获取）" />
+
+        <div class="row">
+          <div>
+            <label>ASR Base URL</label>
+            <input id="asrUrlInput" />
+          </div>
+          <div>
+            <label>ASR Model</label>
+            <input id="asrModelInput" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>语音播报引擎（TTS）</label>
+            <select id="ttsEngineSelect">
+              <option value="edge_tts">微软免费神经语音 edge-tts（云端/Mac通用）</option>
+              <option value="macos_say">Mac 本地语音 say（仅本机 Mac）</option>
+            </select>
+          </div>
+          <div>
+            <label>edge-tts 音色</label>
+            <select id="ttsVoiceSelect">
+              <option value="zh-CN-XiaoxiaoNeural">晓晓（温柔清晰女声）</option>
+              <option value="zh-CN-YunxiNeural">云希（干练男声）</option>
+              <option value="zh-CN-XiaoyiNeural">晓伊（知性女声）</option>
+              <option value="zh-CN-YunjianNeural">云健（稳重播音男声）</option>
+            </select>
+          </div>
+        </div>
+      </details>
+
+      <div class="checkline">
+        <input type="checkbox" id="copyClip" checked />
+        <span>本机 Mac 模式自动复制回答与号码到剪贴板（直接 ⌘V）</span>
+      </div>
+
+      <div class="row" style="margin-top:12px">
+        <button onclick="saveLlm()">保存大模型与语音配置</button>
+      </div>
+      <div class="sub" id="llmTestOut" style="margin-top:8px"></div>
+    </div>
+
+    <!-- Card 3: Meeting Countdown & Calendar -->
+    <div class="card">
+      <h2>
+        <span>3. 日程 / 会议倒计时</span>
+        <button class="sec" onclick="syncCal()">同步日历</button>
+      </h2>
+      <div class="sub" id="calStatus">正在同步...</div>
+      <div class="row" style="margin-top:10px">
+        <input id="mTitle" placeholder="会议名称，如：周例会" style="flex:2" />
+        <input id="mTime" type="time" style="flex:1" />
+        <input id="mDur" type="number" value="30" min="5" max="240" style="flex:0 0 70px" title="时长(分钟)" />
+        <button style="flex:0 0 auto" onclick="addMeeting()">添加</button>
+      </div>
+      <div class="list" id="meetingList"></div>
+    </div>
+
+    <!-- Card 4: Recent Logs + 1-Click Cloud Migration Backup -->
+    <div class="card">
+      <h2>
+        <span>4. 语音记录与配置一键迁移</span>
+        <div style="display:flex;gap:6px">
+          <button class="sec" onclick="exportBackup()">导出备份</button>
+          <button class="green" onclick="document.getElementById('importFile').click()">导入 config.json</button>
+          <input id="importFile" type="file" accept=".json" style="display:none" onchange="importBackup(this)" />
+        </div>
+      </h2>
+      <div class="sub" id="gistInfo">把 Mac 本机的 config.json 一键导入远程服务，348 人电话本+模型 Key+提示词秒级同步！</div>
+      <div class="list" id="chatLog"></div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let CFG = null, PRESETS = {}, ASR_PRESETS = {};
+let ALL_CONTACTS = [], LAST_CONTACTS_SIG = '', POLL_TIMER = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  setTimeout(() => el.style.display = 'none', 2800);
+}
+
+async function boot() {
+  const auth = await (await fetch('/api/auth/me')).json();
+  if (auth.auth_required && !auth.authenticated) {
+    document.getElementById('loginMask').style.display = 'flex';
+    document.getElementById('appWrap').style.display = 'none';
+    setTimeout(() => document.getElementById('loginPw')?.focus(), 50);
+    return;
+  }
+  document.getElementById('loginMask').style.display = 'none';
+  document.getElementById('appWrap').style.display = 'block';
+  document.getElementById('logoutBtn').style.display = auth.auth_required ? 'inline-block' : 'none';
+  await loadAll();
+  if (!POLL_TIMER) POLL_TIMER = setInterval(refreshStatus, 4000);
+}
+
+async function doLogin() {
+  const password = document.getElementById('loginPw').value;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({password})
+  });
+  if (r.ok) {
+    document.getElementById('loginErr').textContent = '';
+    document.getElementById('loginPw').value = '';
+    await boot();
+  } else {
+    document.getElementById('loginErr').textContent = '密码错误，请重试';
+  }
+}
+
+async function doLogout() {
+  await fetch('/api/auth/logout', {method: 'POST'});
+  if (POLL_TIMER) { clearInterval(POLL_TIMER); POLL_TIMER = null; }
+  await boot();
+}
+
+async function loadAll() {
+  const [cRes, sRes] = await Promise.all([fetch('/api/config'), fetch('/api/status')]);
+  if (cRes.status === 401 || sRes.status === 401) { await boot(); return; }
+  const cData = await cRes.json(); const sData = await sRes.json();
+  CFG = cData.config; PRESETS = cData.presets; ASR_PRESETS = cData.asr_presets || {};
+  renderConfig(); renderStatus(sData);
+}
+
+function renderConfig() {
+  const sel = document.getElementById('providerSelect');
+  sel.innerHTML = Object.entries(PRESETS).map(([k,v]) =>
+    `<option value="${k}" ${CFG.llm.provider===k?'selected':''}>${v.label}</option>`).join('');
+  document.getElementById('apiKeyInput').value = CFG.llm.api_key || '';
+  document.getElementById('baseUrlInput').value = CFG.llm.base_url || '';
+  document.getElementById('modelInput').value = CFG.llm.model || '';
+  document.getElementById('sysPromptInput').value = CFG.llm.system_prompt || '';
+  document.getElementById('copyClip').checked = !!CFG.llm.copy_reply_to_clipboard;
+
+  const asr = CFG.asr || {};
+  const asrSel = document.getElementById('asrPresetSelect');
+  asrSel.innerHTML = Object.entries(ASR_PRESETS).map(([k,v]) =>
+    `<option value="${k}" ${(asr.provider||'siliconflow')===k?'selected':''}>${v.label}</option>`).join('');
+  document.getElementById('asrKeyInput').value = asr.whisper_api_key || '';
+  document.getElementById('asrUrlInput').value = asr.whisper_base_url || 'https://api.siliconflow.cn/v1';
+  document.getElementById('asrModelInput').value = asr.whisper_model || 'FunAudioLLM/SenseVoiceSmall';
+
+  const tts = CFG.tts || {};
+  document.getElementById('ttsEngineSelect').value = tts.engine || 'edge_tts';
+  document.getElementById('ttsVoiceSelect').value = tts.edge_voice || 'zh-CN-XiaoxiaoNeural';
+}
+
+function applyPreset() {
+  const k = document.getElementById('providerSelect').value;
+  const p = PRESETS[k]; if (!p) return;
+  document.getElementById('baseUrlInput').value = p.base_url;
+  document.getElementById('modelInput').value = p.model;
+}
+
+function applyAsrPreset() {
+  const k = document.getElementById('asrPresetSelect').value;
+  const p = ASR_PRESETS[k]; if (!p) return;
+  if (p.base_url) document.getElementById('asrUrlInput').value = p.base_url;
+  if (p.model) document.getElementById('asrModelInput').value = p.model;
+}
+
+async function addContact() {
+  const name = document.getElementById('cName').value.trim();
+  const phone = document.getElementById('cPhone').value.trim();
+  const note = document.getElementById('cNote').value.trim();
+  if (!name || !phone) { toast('请填写姓名和电话'); return; }
+  await fetch('/api/contacts', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({name, phone, note})
+  });
+  document.getElementById('cName').value = '';
+  document.getElementById('cPhone').value = '';
+  document.getElementById('cNote').value = '';
+  toast('已保存并同步到 EchoEar'); refreshStatus();
+}
+
+async function importBatch() {
+  const text = document.getElementById('batchTxt').value;
+  const r = await (await fetch('/api/contacts/batch', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({text})
+  })).json();
+  document.getElementById('batchTxt').value = '';
+  toast(`已批量导入 ${r.imported} 位联系人`); refreshStatus();
+}
+
+async function delContact(id) {
+  await fetch('/api/contacts/' + id, {method: 'DELETE'});
+  toast('已删除联系人'); refreshStatus();
+}
+
+async function runLookup(push) {
+  const query = document.getElementById('lookupInput').value.trim();
+  if (!query) return;
+  const r = await (await fetch('/api/contacts/lookup', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({query, push})
+  })).json();
+  const out = document.getElementById('lookupOut');
+  const tag = r.mode === 'reverse' ? '尾号反查机主' : '正向查询';
+  if (r.matches && r.matches.length) {
+    out.innerHTML = `✅ [${tag}] ` + r.matches.map(m =>
+      `<b>${m.name}</b> <span class="phone-num">${m.phone_fmt}</span> ${m.note?`(${m.note})`:''}`
+    ).join(' ｜ ');
+    if (push) toast('查询结果已大字推送到 EchoEar！');
+  } else {
+    out.textContent = `❌ [${tag}] 电话本里暂未匹配到「${query}」`;
+  }
+}
+
+async function pushOne(id) {
+  const r = await (await fetch('/api/contacts/lookup', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({id, push: true})
+  })).json();
+  if (r.matches && r.matches.length) {
+    const m = r.matches[0];
+    document.getElementById('lookupOut').innerHTML =
+      `✅ [已推屏] <b>${m.name}</b> <span class="phone-num">${m.phone_fmt}</span> ${m.note?`(${m.note})`:''}`;
+    toast(`已将 ${m.name} 推送到 EchoEar 圆屏！`);
+  }
+}
+
+async function saveLlm() {
+  const k = document.getElementById('providerSelect').value;
+  const proto = (PRESETS[k] && PRESETS[k].protocol) || 'openai';
+  const ak = document.getElementById('asrPresetSelect').value;
+  const asrMode = (ASR_PRESETS[ak] && ASR_PRESETS[ak].mode) || 'auto';
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      llm: {
+        provider: k, protocol: proto,
+        api_key: document.getElementById('apiKeyInput').value.trim(),
+        base_url: document.getElementById('baseUrlInput').value.trim(),
+        model: document.getElementById('modelInput').value.trim(),
+        system_prompt: document.getElementById('sysPromptInput').value.trim(),
+        copy_reply_to_clipboard: document.getElementById('copyClip').checked
+      },
+      asr: {
+        provider: ak,
+        mode: asrMode,
+        whisper_api_key: document.getElementById('asrKeyInput').value.trim(),
+        whisper_base_url: document.getElementById('asrUrlInput').value.trim(),
+        whisper_model: document.getElementById('asrModelInput').value.trim()
+      },
+      tts: {
+        engine: document.getElementById('ttsEngineSelect').value,
+        edge_voice: document.getElementById('ttsVoiceSelect').value
+      }
+    })
+  });
+  toast('模型、语音与提示词配置已保存');
+}
+
+async function testLlm() {
+  await saveLlm();
+  const out = document.getElementById('llmTestOut');
+  out.textContent = '正在请求你的模型接口...';
+  const r = await (await fetch('/api/llm/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'})).json();
+  out.textContent = (r.ok ? '✅ 连通成功：' : '❌ 失败：') + r.reply + (r.error ? ' ('+r.error+')' : '');
+}
+
+async function addMeeting() {
+  const title = document.getElementById('mTitle').value.trim() || '工作会议';
+  const start_time = document.getElementById('mTime').value;
+  const duration_min = parseInt(document.getElementById('mDur').value || '30', 10);
+  await fetch('/api/meetings', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({title, start_time, duration_min})
+  });
+  document.getElementById('mTitle').value = '';
+  toast('日程已同步至 EchoEar'); refreshStatus();
+}
+
+async function delMeeting(id) {
+  await fetch('/api/meetings/' + id, {method:'DELETE'}); refreshStatus();
+}
+
+async function syncCal() {
+  await fetch('/api/calendar/sync', {method:'POST'});
+  toast('已刷新日历'); refreshStatus();
+}
+
+function exportBackup() {
+  window.location.href = '/api/backup/export';
+}
+
+async function importBackup(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const txt = await file.text();
+    const json = JSON.parse(txt);
+    const r = await (await fetch('/api/backup/import', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(json)
+    })).json();
+    if (r.ok) {
+      toast(`导入成功！已同步 ${r.contacts} 位联系人与全部模型配置`);
+      await loadAll();
+    } else {
+      toast('导入失败：' + (r.error || '格式错误'));
+    }
+  } catch (e) {
+    toast('解析 JSON 失败：' + e.message);
+  }
+  input.value = '';
+}
+
+function renderContacts() {
+  const q = (document.getElementById('contactFilter')?.value || '').trim().toLowerCase();
+  const filtered = q
+    ? ALL_CONTACTS.filter(c =>
+        `${c.name} ${c.phone} ${c.note||''} ${c.dept||''} ${c.room||''}`.toLowerCase().includes(q)
+      )
+    : ALL_CONTACTS;
+  const shown = filtered.slice(0, 60);
+  const hint = document.getElementById('contactCountHint');
+  if (hint) {
+    hint.textContent = filtered.length > shown.length
+      ? `显示前 ${shown.length} 条 / 共匹配 ${filtered.length} 人（输入姓名、部门或分机号快速筛选）`
+      : `共 ${filtered.length} 人`;
+  }
+  const cList = document.getElementById('contactList');
+  cList.innerHTML = shown.map(c =>
+    `<div class="item">
+       <div><b>${c.name}</b> <span class="phone-num">${c.phone || '暂未登记'}</span>${c.note?`<div class="sub">${c.note}</div>`:''}</div>
+       <div style="display:flex;gap:6px">
+         <button class="sec" onclick="pushOne('${c.id}')">推屏</button>
+         <button class="danger" onclick="delContact('${c.id}')">删</button>
+       </div>
+     </div>`
+  ).join('') || '<div class="sub">未匹配到联系人</div>';
+}
+
+function renderStatus(s) {
+  document.getElementById('otaInfo').innerHTML = `EchoEar OTA 地址：<code>${s.ota_url}</code>`;
+  const db = document.getElementById('devBadge');
+  db.textContent = s.device.online ? `EchoEar 在线 (${s.device.ip})` : 'EchoEar 等待连接';
+  db.className = 'pill ' + (s.device.online ? 'ok' : 'warn');
+
+  const allC = s.all_contacts || [];
+  document.getElementById('pbBadge').textContent = `电话本 ${allC.length} 人`;
+
+  const sb = document.getElementById('syncBadge');
+  if (s.is_cloud) {
+    sb.style.display = 'inline-block';
+    sb.textContent = s.gist_sync?.enabled ? '云端 Gist 持久同步' : '云端模式（建议绑 Gist）';
+    sb.className = 'pill ' + (s.gist_sync?.enabled ? 'ok' : 'warn');
+  }
+  if (s.gist_sync?.message) {
+    document.getElementById('gistInfo').textContent = `持久同步：${s.gist_sync.message} ｜ 支持一键导出或导入 Mac config.json`;
+  }
+
+  const sig = `${allC.length}:${allC[0]?.id||''}:${allC[allC.length-1]?.id||''}`;
+  if (sig !== LAST_CONTACTS_SIG) {
+    ALL_CONTACTS = allC;
+    LAST_CONTACTS_SIG = sig;
+    renderContacts();
+  }
+
+  document.getElementById('calStatus').textContent = s.calendar_sync.message || '';
+  const mBox = document.getElementById('meetingList');
+  const ms = s.snapshot.meetings || [];
+  mBox.innerHTML = ms.map(m =>
+    `<div class="item"><div><b>${m.start_str}–${m.end_str} ${m.title}</b><div class="sub">${m.source==='manual'?'手动添加':'Apple 日历'}${m.in_progress?' · 进行中':''}</div></div>${m.source==='manual'?`<button class="danger" onclick="delMeeting('${m.id}')">删除</button>`:''}</div>`
+  ).join('') || '<div class="sub">今日暂无后续会议</div>';
+
+  const cBox = document.getElementById('chatLog');
+  const chats = s.chat_history || [];
+  cBox.innerHTML = chats.slice().reverse().map(c =>
+    `<div class="item"><div><b>${c.role==='user'?'我':'EchoEar'}：</b>${c.content}</div></div>`
+  ).join('') || '<div class="sub">暂无语音记录</div>';
+}
+
+async function refreshStatus() {
+  const res = await fetch('/api/status');
+  if (res.status === 401) { await boot(); return; }
+  renderStatus(await res.json());
+}
+boot();
+</script>
+</body>
+</html>

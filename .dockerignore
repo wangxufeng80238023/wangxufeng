@@ -1,0 +1,12 @@
+.git
+.gitignore
+mac_hub/config.json
+mac_hub/config.tmp
+mac_hub/org_directory_import.csv
+mac_hub/hub.log
+mac_hub/apple_asr
+mac_hub/__pycache__
+*.pyc
+.DS_Store
+sdkconfig.echoear*
+*.sh
