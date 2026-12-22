@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from calendar_sync import CalendarSyncService
-from config_store import ASR_PRESETS, PROVIDER_PRESETS, ConfigStore
+from config_store import ALARM_SONGS, ASR_PRESETS, PROVIDER_PRESETS, TTS_VOICES, ConfigStore
 from phonebook import (
     format_phone_display,
     parse_batch_contacts_text,
@@ -27,8 +27,11 @@ from voice_pipeline import (
     call_user_llm,
     copy_to_mac_clipboard,
     decode_opus_frames_to_wav,
+    synthesize_tts_mp3_bytes,
     synthesize_tts_opus_frames,
     transcribe_wav,
+    try_handle_schedule_query_or_delete,
+    try_handle_voice_switch_command,
     try_parse_voice_meeting_command,
 )
 
@@ -112,6 +115,7 @@ class HubState:
         self.update_event: Optional[asyncio.Event] = None
 
         self.last_phone_lookup: Optional[Dict[str, Any]] = None
+        self.last_alarm_test: Optional[Dict[str, Any]] = None
         self.lookup_history: List[Dict[str, Any]] = []
         self.chat_history: List[Dict[str, str]] = []
         self.device_last_seen: float = 0.0
@@ -158,7 +162,19 @@ class HubState:
 
     def clear_phone_lookup(self) -> None:
         self.last_phone_lookup = None
+        self.last_alarm_test = None
         self.notify_change()
+
+    def trigger_alarm_test(self, song: str = "alarm_canon.ogg") -> Dict[str, Any]:
+        ev = {
+            "id": f"at-{uuid.uuid4().hex[:6]}",
+            "song": song or "alarm_canon.ogg",
+            "time_str": datetime.now(CST).strftime("%H:%M"),
+            "timestamp": int(time.time()),
+        }
+        self.last_alarm_test = ev
+        self.notify_change()
+        return ev
 
     def build_device_snapshot(self) -> Dict[str, Any]:
         cfg = self.config_store.get()
@@ -182,9 +198,10 @@ class HubState:
             "contact_count": len(raw_contacts),
             "contacts": device_contacts,
             "phone_lookup": self.last_phone_lookup,
+            "alarm_test": self.last_alarm_test,
             "lead_alert_min": int(cfg.get("calendar", {}).get("lead_alert_minutes", 5)),
             "next_meeting": next_meeting,
-            "meetings": meetings[:4],
+            "meetings": meetings[:8],
             "llm_ready": bool((cfg.get("llm", {}).get("api_key") or "").strip()),
             "llm_model": cfg.get("llm", {}).get("model", ""),
         }
@@ -430,25 +447,50 @@ async def voice_ws(ws: WebSocket):
 
         clip_override: Optional[str] = None
 
-        # Priority 1: Bidirectional Phonebook Lookup
-        phone_res = try_handle_phone_voice_query(user_text, state.config_store.get_contacts())
-        if phone_res is not None:
-            state.push_phone_lookup(phone_res)
-            reply = phone_res["reply"]
-            clip_override = phone_res.get("clipboard_text") or ""
+        # Priority 0: Voice-on-the-fly TTS Voice Switching ('换个声音' / '换男声' / '换云健' / '换东北话')
+        cur_voice = cfg.get("tts", {}).get("edge_voice") or "zh-CN-XiaoxiaoNeural"
+        vs_res = try_handle_voice_switch_command(user_text, cur_voice, TTS_VOICES)
+        if vs_res is not None:
+            new_voice_id, reply = vs_res
+            state.config_store.update({"tts": {"engine": "edge_tts", "edge_voice": new_voice_id}})
+            state.notify_change()
         else:
-            # Priority 2: Voice Quick Meeting Add
-            parsed_m = try_parse_voice_meeting_command(user_text)
-            if parsed_m:
-                title, st_ep, dur = parsed_m
-                item = state.config_store.add_manual_meeting(title, st_ep, dur)
-                state.notify_change()
-                t_str = datetime.fromtimestamp(item["start_epoch"], tz=CST).strftime("%H:%M")
-                reply = f"好的，已添加 {t_str} 的「{item['title']}」日程倒计时。"
+            # Priority 1: Bidirectional Phonebook Lookup (voice-only crisp readback!)
+            phone_res = try_handle_phone_voice_query(user_text, state.config_store.get_contacts())
+            if phone_res is not None:
+                state.push_phone_lookup(phone_res)
+                reply = phone_res["reply"]
+                clip_override = phone_res.get("clipboard_text") or ""
             else:
-                # Priority 3: User's own LLM API Key
-                ctx = state.build_llm_context_summary()
-                reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
+                # Priority 2: Schedule Query or Deletion ('今天有什么日程' / '取消周例会')
+                sched_msg = try_handle_schedule_query_or_delete(
+                    user_text, state.config_store, state.calendar_sync
+                )
+                if sched_msg is not None:
+                    state.notify_change()
+                    reply = sched_msg
+                else:
+                    # Priority 3: Rich Voice Schedule / Musical Alarm Add
+                    parsed_m = try_parse_voice_meeting_command(user_text)
+                    if parsed_m:
+                        item = state.config_store.add_manual_meeting(
+                            parsed_m["title"],
+                            parsed_m["start_epoch"],
+                            parsed_m["duration_min"],
+                            alarm_song=parsed_m["alarm_song"],
+                            remind_before_min=parsed_m["remind_before_min"],
+                        )
+                        state.notify_change()
+                        st_dt = datetime.fromtimestamp(item["start_epoch"], tz=CST)
+                        now_dt = datetime.now(CST)
+                        dd = st_dt.date().toordinal() - now_dt.date().toordinal()
+                        day_s = "今天" if dd == 0 else ("明天" if dd == 1 else ("后天" if dd == 2 else st_dt.strftime("%m月%d日")))
+                        lead_s = f"，提前{item['remind_before_min']}分钟" if item.get("remind_before_min") else "，准点"
+                        reply = f"好的，已录入{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
+                    else:
+                        # Priority 4: User's own LLM API Key
+                        ctx = state.build_llm_context_summary()
+                        reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
 
         state.chat_history.append({"role": "user", "content": user_text})
         state.chat_history.append({"role": "assistant", "content": reply})
@@ -563,6 +605,8 @@ async def api_status(request: Request):
             "chat_history": state.chat_history[-10:],
             "presets": PROVIDER_PRESETS,
             "asr_presets": ASR_PRESETS,
+            "tts_voices": TTS_VOICES,
+            "alarm_songs": ALARM_SONGS,
         }
     )
 
@@ -574,6 +618,8 @@ async def api_get_config():
             "config": state.config_store.get(),
             "presets": PROVIDER_PRESETS,
             "asr_presets": ASR_PRESETS,
+            "tts_voices": TTS_VOICES,
+            "alarm_songs": ALARM_SONGS,
         }
     )
 
@@ -703,28 +749,66 @@ async def api_llm_test(request: Request):
     return JSONResponse({"ok": err is None, "reply": reply, "error": err})
 
 
+@app.post("/api/tts/preview")
+async def api_tts_preview(request: Request):
+    body = await request.json()
+    voice = str(body.get("voice") or "zh-CN-XiaoxiaoNeural").strip()
+    text = str(body.get("text") or "你好，我是小冀，你的桌面语音工作副驾，很高兴为你服务。").strip()
+    mp3 = await asyncio.to_thread(synthesize_tts_mp3_bytes, text, voice)
+    if not mp3:
+        return JSONResponse({"ok": False, "error": "edge-tts 未安装或暂不可用"}, status_code=500)
+    return Response(content=mp3, media_type="audio/mpeg")
+
+
+@app.post("/api/alarm/test")
+async def api_alarm_test(request: Request):
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    song = str(body.get("song") or "alarm_canon.ogg").strip()
+    ev = state.trigger_alarm_test(song)
+    return JSONResponse({"ok": True, "alarm_test": ev})
+
+
 @app.post("/api/meetings")
 async def api_add_meeting(request: Request):
     body = await request.json()
-    title = str(body.get("title") or "工作会议")
+    title = str(body.get("title") or "工作日程")
+    date_str = str(body.get("date") or "").strip()
     time_str = str(body.get("start_time") or "").strip()
     duration_min = int(body.get("duration_min") or 30)
     location = str(body.get("location") or "")
+    alarm_song = str(body.get("alarm_song") or "alarm_canon.ogg").strip()
+    remind_before_min = int(body.get("remind_before_min") or 0)
 
     if body.get("in_minutes"):
         start_epoch = int(time.time()) + int(body["in_minutes"]) * 60
     elif ":" in time_str:
         hh, mm = [int(x) for x in time_str.split(":")[:2]]
         now = datetime.now(CST)
-        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        st = int(target.timestamp())
-        if st < int(time.time()) - 120:
-            st += 86400
-        start_epoch = st
+        if date_str and len(date_str) == 10 and "-" in date_str:
+            yy, mo, dy = [int(x) for x in date_str.split("-")[:3]]
+            target = now.replace(year=yy, month=mo, day=dy, hour=hh, minute=mm, second=0, microsecond=0)
+            start_epoch = int(target.timestamp())
+        else:
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            st = int(target.timestamp())
+            if st < int(time.time()) - 120:
+                st += 86400
+            start_epoch = st
     else:
         start_epoch = int(time.time()) + 15 * 60
 
-    item = state.config_store.add_manual_meeting(title, start_epoch, duration_min, location)
+    item = state.config_store.add_manual_meeting(
+        title,
+        start_epoch,
+        duration_min,
+        location,
+        alarm_song=alarm_song,
+        remind_before_min=remind_before_min,
+    )
     state.notify_change()
     return JSONResponse({"ok": True, "meeting": item})
 

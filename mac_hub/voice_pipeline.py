@@ -460,38 +460,250 @@ async def call_user_llm(
         return "暂时无法连接你的模型接口，请检查网络或配置。", str(e)
 
 
-def try_parse_voice_meeting_command(text: str) -> Optional[Tuple[str, int, int]]:
-    """
-    Quickly detects voice commands like '添加一个15点半的产品评审' or '提醒我10分钟后开会'.
-    Returns (title, start_epoch, duration_min) or None.
-    """
-    if not any(k in text for k in ("会议", "开会", "日程", "提醒我", "加个日程", "添加日程")):
+def synthesize_tts_mp3_bytes(text: str, edge_voice: str = "zh-CN-XiaoxiaoNeural") -> Optional[bytes]:
+    """Renders crisp MP3 preview via Microsoft edge-tts for browser voice preview."""
+    clean = re.sub(r"[*_`#>\[\]]+", "", text).strip()
+    if not clean:
         return None
-    now = datetime.now(CST)
-    # Pattern 1: relative minutes ("10分钟后...")
-    m_rel = re.search(r"(\d+)\s*分钟后", text)
-    if m_rel:
-        mins = max(1, int(m_rel.group(1)))
-        title = re.sub(r".*?分钟后[的]?", "", text).strip(" ，。！？") or "提醒日程"
-        return title[:24], int(time.time()) + mins * 60, 30
+    with tempfile.TemporaryDirectory(prefix="echoear_preview_") as td:
+        mp3_path = os.path.join(td, "preview.mp3")
+        edge_bin = shutil.which("edge-tts")
+        cmd = (
+            [edge_bin, "--voice", edge_voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
+            if edge_bin
+            else [sys.executable, "-m", "edge_tts", "--voice", edge_voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
+        )
+        proc = subprocess.run(cmd, capture_output=True, timeout=18.0)
+        if proc.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100:
+            return Path(mp3_path).read_bytes()
+    return None
 
-    # Pattern 2: clock time ("15点30", "下午3点半", "14:20")
-    m_hm = re.search(r"(上午|下午|晚上)?\s*(\d{1,2})\s*(?:点|:|：)\s*(半|\d{1,2})?", text)
-    if m_hm:
-        ampm, h_str, min_str = m_hm.group(1), m_hm.group(2), m_hm.group(3)
-        hh = int(h_str)
-        mm = 30 if min_str == "半" else (int(min_str) if min_str and min_str.isdigit() else 0)
-        if ampm in ("下午", "晚上") and 1 <= hh <= 11:
-            hh += 12
-        if 0 <= hh <= 23 and 0 <= mm <= 59:
-            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if target.timestamp() <= time.time():
-                target = target.replace(day=target.day)  # keep same day or add 24h
-                st = int(target.timestamp()) + 86400
+
+def try_handle_voice_switch_command(
+    text: str, current_voice: str, voices: List[Dict[str, str]]
+) -> Optional[Tuple[str, str]]:
+    """
+    Detects voice switching commands like '换个声音' / '换男声' / '换云健的声音' / '换东北话'.
+    Returns (new_voice_id, spoken_confirmation) or None.
+    """
+    t = str(text or "").strip()
+    if not t:
+        return None
+    has_switch = any(k in t for k in ("换个声", "换声", "换音色", "换个音色", "换男声", "换女声", "换个男", "换个女", "换播音", "换东北", "换陕西", "换台湾", "换粤语", "换成"))
+    if not has_switch:
+        return None
+    if "换成" in t and not any(k in t for k in ("声", "音", "晓晓", "晓伊", "云希", "云健", "云扬", "云夏", "晓北", "晓妮", "晓臻", "云哲", "晓曼", "云龙", "东北", "陕西", "台湾", "粤语", "播音")):
+        return None
+
+    # 1. Exact keyword match
+    for v in voices:
+        kws = [k.strip() for k in v.get("keywords", "").split(",") if k.strip()]
+        if any(k in t for k in kws if k not in ("男声", "女声", "默认")):
+            return v["id"], f"好呀，已经换成{v['label'].split('（')[0]}的声音了，你听听怎么样？"
+
+    # 2. Gender filter ('换男声' / '换女声')
+    if any(k in t for k in ("男声", "男生", "男的", "换个男")):
+        males = [v for v in voices if v.get("gender") == "male"]
+        cur_idx = next((i for i, v in enumerate(males) if v["id"] == current_voice), -1)
+        nxt = males[(cur_idx + 1) % len(males)]
+        return nxt["id"], f"好呀，已经换成{nxt['label'].split('（')[0]}男声了，你听听满意吗？"
+
+    if any(k in t for k in ("女声", "女生", "女的", "换个女")):
+        females = [v for v in voices if v.get("gender") == "female"]
+        cur_idx = next((i for i, v in enumerate(females) if v["id"] == current_voice), -1)
+        nxt = females[(cur_idx + 1) % len(females)]
+        return nxt["id"], f"好呀，已经换成{nxt['label'].split('（')[0]}女声了，你听听满意吗？"
+
+    # 3. Generic cycle ('换个声音' / '换音色')
+    cur_idx = next((i for i, v in enumerate(voices) if v["id"] == current_voice), -1)
+    nxt = voices[(cur_idx + 1) % len(voices)]
+    return nxt["id"], f"好呀，小冀已经切换成{nxt['label'].split('（')[0]}的声音了，你觉得怎么样？"
+
+
+_CN_NUM = {
+    "零": 0, "〇": 0, "一": 1, "两": 2, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _parse_cn_int(s: str) -> Optional[int]:
+    s = s.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s in _CN_NUM:
+        return _CN_NUM[s]
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if parts[0] == "" else _CN_NUM.get(parts[0], 0)
+        ones = 0 if parts[1] == "" else _CN_NUM.get(parts[1], 0)
+        return tens * 10 + ones
+    return None
+
+
+def _pick_alarm_song(text: str) -> Tuple[str, str]:
+    if "茉莉" in text:
+        return "alarm_jasmine.ogg", "《茉莉花》"
+    if "欢乐颂" in text:
+        return "alarm_ode.ogg", "《欢乐颂》"
+    if "晨光" in text or "风铃" in text or "电子" in text:
+        return "alarm_morning.ogg", "《晨光风铃》"
+    return "alarm_canon.ogg", "《卡农》"
+
+
+def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
+    """
+    Parses rich voice schedule & musical alarm commands:
+      - '5分钟后提醒我给胡志文回电话' / '半小时后开安全例会' / '2小时后交材料'
+      - '今天下午4点半开周例会' / '明天上午9点半去903室开会' / '定一个8点半的闹钟'
+      - '后天上午10点安全检查，提前10分钟提醒，用茉莉花铃声'
+    Returns dict {title, start_epoch, duration_min, alarm_song, song_label, remind_before_min} or None.
+    """
+    t = str(text or "").strip()
+    if not any(k in t for k in ("会议", "开会", "日程", "提醒", "闹钟", "叫我", "预约", "行程", "安排")):
+        return None
+    # Do not confuse schedule queries or deletions with adding
+    if any(k in t for k in ("有什么日程", "有什么会议", "有哪些", "啥日程", "啥安排", "下一个日程", "查日程", "看日程", "取消", "删除", "清空")):
+        return None
+
+    now = datetime.now(CST)
+    song_id, song_label = _pick_alarm_song(t)
+
+    remind_before = 0
+    m_lead = re.search(r"提前\s*([0-9一二两三四五六七八九十]+)\s*分钟", t)
+    if m_lead:
+        val = _parse_cn_int(m_lead.group(1))
+        if val is not None:
+            remind_before = max(0, min(60, val))
+
+    # Strip trailing song/lead directives from title extraction copy
+    t_core = re.sub(r"[，,。]?\s*(提前\s*[0-9一二两三四五六七八九十]+\s*分钟提醒?|用.*?(铃声|歌曲|音乐|提醒))", "", t)
+
+    # Pattern 1: relative minutes / hours ('5分钟后', '半小时后', '1小时后', '一个半小时后')
+    m_half = re.search(r"(半个?小时|一个半小时)\s*后", t_core)
+    m_hr = re.search(r"([0-9一二两三四五六七八九十]+)\s*个?小时\s*后", t_core)
+    m_min = re.search(r"([0-9一二两三四五六七八九十]+)\s*分钟\s*后", t_core)
+
+    start_epoch: Optional[int] = None
+    title = ""
+
+    if m_half:
+        mins = 90 if "一个半" in m_half.group(1) else 30
+        start_epoch = int(time.time()) + mins * 60
+        title = re.sub(r".*?(半个?小时|一个半小时)\s*后[的]?", "", t_core)
+    elif m_hr:
+        hrs = _parse_cn_int(m_hr.group(1))
+        if hrs and hrs > 0:
+            start_epoch = int(time.time()) + hrs * 3600
+            title = re.sub(r".*?小时\s*后[的]?", "", t_core)
+    elif m_min:
+        mins = _parse_cn_int(m_min.group(1))
+        if mins and mins > 0:
+            start_epoch = int(time.time()) + mins * 60
+            title = re.sub(r".*?分钟\s*后[的]?", "", t_core)
+    else:
+        # Pattern 2: clock time with optional day ('今天/明天/后天/X月Y日')
+        day_offset = 0
+        explicit_date = None
+        if "明天" in t_core or "明早" in t_core or "明晚" in t_core:
+            day_offset = 1
+        elif "后天" in t_core:
+            day_offset = 2
+        m_md = re.search(r"([0-9一二三四五六七八九十]{1,2})\s*月\s*([0-9一二三四五六七八九十]{1,3})\s*[日号]", t_core)
+        if m_md:
+            mo = _parse_cn_int(m_md.group(1))
+            dy = _parse_cn_int(m_md.group(2))
+            if mo and dy and 1 <= mo <= 12 and 1 <= dy <= 31:
+                try:
+                    explicit_date = now.replace(month=mo, day=dy)
+                    if explicit_date.date() < now.date():
+                        explicit_date = explicit_date.replace(year=now.year + 1)
+                except ValueError:
+                    explicit_date = None
+
+        m_hm = re.search(
+            r"(上午|早上|清晨|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*([0-9一二两三四五六七八九十]{1,2})\s*(?:点|:|：)\s*(半|一刻|三刻|[0-9一二两三四五六七八九十]{1,2})?\s*分?",
+            t_core,
+        )
+        if m_hm:
+            ampm = m_hm.group(1) or ""
+            hh = _parse_cn_int(m_hm.group(2))
+            min_raw = m_hm.group(3) or ""
+            if min_raw == "半":
+                mm = 30
+            elif min_raw == "一刻":
+                mm = 15
+            elif min_raw == "三刻":
+                mm = 45
+            elif min_raw:
+                mm = _parse_cn_int(min_raw) or 0
             else:
+                mm = 0
+            if hh is not None and 0 <= hh <= 23 and 0 <= mm <= 59:
+                if ampm in ("下午", "傍晚", "晚上", "今晚", "明晚") and 1 <= hh <= 11:
+                    hh += 12
+                elif ampm == "中午" and 1 <= hh <= 5:
+                    hh += 12
+                base_dt = explicit_date if explicit_date else (now + timedelta(days=day_offset))
+                target = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 st = int(target.timestamp())
-            title = re.sub(r"(帮我|请)?(添加|加|建|定|安排|提醒我).{0,12}?(分|半|点|后)[的]?", "", text).strip(" ，。！？")
-            if not title or len(title) < 2:
-                title = "会议日程"
-            return title[:24], st, 30
+                if not explicit_date and day_offset == 0 and st <= int(time.time()) - 30:
+                    st += 86400
+                start_epoch = st
+                title = t_core[m_hm.end():]
+
+    if start_epoch is None:
+        return None
+
+    title = re.sub(r"^(提醒我|叫我|通知我|的|去|定一个|定个|设一个|设个|加个|添加|安排)", "", title.strip(" ，。！？：:"))
+    title = re.sub(r"(的?闹钟|的?提醒|的?日程)$", "", title).strip(" ，。！？：:")
+    if not title or len(title) < 2:
+        title = "闹钟提醒" if "闹钟" in t else "日程提醒"
+
+    return {
+        "title": title[:28],
+        "start_epoch": start_epoch,
+        "duration_min": 30,
+        "alarm_song": song_id,
+        "song_label": song_label,
+        "remind_before_min": remind_before,
+    }
+
+
+def try_handle_schedule_query_or_delete(text: str, config_store, calendar_sync) -> Optional[str]:
+    """Handles voice queries ('今天有什么日程') and deletions ('取消周例会')."""
+    t = str(text or "").strip()
+    if not any(k in t for k in ("日程", "会议", "安排", "提醒", "闹钟", "行程")):
+        return None
+
+    # Delete / cancel
+    if any(k in t for k in ("取消", "删除", "删掉", "去掉", "清空")):
+        if any(k in t for k in ("全部", "所有", "清空")):
+            n = config_store.delete_meetings_by_keyword(clear_all=True)
+            return f"好的，已清空 {n} 条日程提醒。" if n else "当前没有待提醒的日程。"
+        kw = re.sub(r"(帮我|请|取消|删除|删掉|去掉|今天的?|明天的?|所有|的|日程|会议|提醒|闹钟)", "", t).strip(" ，。！？")
+        if kw:
+            n = config_store.delete_meetings_by_keyword(kw)
+            if n > 0:
+                return f"好的，已取消包含「{kw}」的 {n} 条日程提醒。"
+            return f"没有找到包含「{kw}」的日程提醒。"
+        return None
+
+    # Query upcoming schedules
+    if any(k in t for k in ("有什么", "有哪些", "啥", "查", "看", "几点", "下一个", "还有")):
+        meetings = calendar_sync.get_merged_meetings()
+        if "明天" in t:
+            meetings = [m for m in meetings if m.get("day_label") == "明天"]
+            prefix = "明天"
+        elif "今天" in t:
+            meetings = [m for m in meetings if m.get("day_label") == "今天"]
+            prefix = "今天"
+        else:
+            prefix = "接下来"
+        if not meetings:
+            return f"{prefix}暂无安排的日程提醒。"
+        parts = [f"{m['day_label']}{m['start_str']}{m['title']}" for m in meetings[:4]]
+        return f"{prefix}共有 {len(meetings)} 项日程：{'；'.join(parts)}。"
+
     return None

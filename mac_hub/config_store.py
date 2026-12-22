@@ -41,6 +41,28 @@ ASR_PRESETS: Dict[str, Dict[str, str]] = {
     },
 }
 
+TTS_VOICES: List[Dict[str, str]] = [
+    {"id": "zh-CN-XiaoxiaoNeural", "label": "晓晓（温柔清晰女声·默认）", "gender": "female", "keywords": "晓晓,女声,温柔,默认"},
+    {"id": "zh-CN-XiaoyiNeural", "label": "晓伊（知性干练女声）", "gender": "female", "keywords": "晓伊,知性,干练"},
+    {"id": "zh-CN-YunxiNeural", "label": "云希（阳光清爽男声）", "gender": "male", "keywords": "云希,男声,阳光,年轻"},
+    {"id": "zh-CN-YunjianNeural", "label": "云健（沉稳新闻播音男声）", "gender": "male", "keywords": "云健,播音,新闻,沉稳,磁性"},
+    {"id": "zh-CN-YunyangNeural", "label": "云扬（专业商务男声）", "gender": "male", "keywords": "云扬,商务,专业"},
+    {"id": "zh-CN-YunxiaNeural", "label": "云夏（轻快少年男声）", "gender": "male", "keywords": "云夏,少年"},
+    {"id": "zh-CN-liaoning-XiaobeiNeural", "label": "晓北（东北话女声·亲切幽默）", "gender": "female", "keywords": "晓北,东北,东北话"},
+    {"id": "zh-CN-shaanxi-XiaoniNeural", "label": "晓妮（陕西话女声）", "gender": "female", "keywords": "晓妮,陕西,陕西话"},
+    {"id": "zh-TW-HsiaoChenNeural", "label": "晓臻（台湾甜美女声）", "gender": "female", "keywords": "晓臻,台湾,甜美"},
+    {"id": "zh-TW-YunJheNeural", "label": "云哲（台湾温和男声）", "gender": "male", "keywords": "云哲,台湾男声"},
+    {"id": "zh-HK-HiuMaanNeural", "label": "晓曼（粤语女声）", "gender": "female", "keywords": "晓曼,粤语,广东话"},
+    {"id": "zh-HK-WanLungNeural", "label": "云龙（粤语男声）", "gender": "male", "keywords": "云龙,粤语男声"},
+]
+
+ALARM_SONGS: List[Dict[str, str]] = [
+    {"id": "alarm_canon.ogg", "label": "《卡农》钢琴八音盒（优雅清亮）", "keywords": "卡农,钢琴"},
+    {"id": "alarm_jasmine.ogg", "label": "《茉莉花》舒缓民乐（温润悦耳）", "keywords": "茉莉花,民乐"},
+    {"id": "alarm_ode.ogg", "label": "《欢乐颂》明快交响（提神醒脑）", "keywords": "欢乐颂,交响"},
+    {"id": "alarm_morning.ogg", "label": "《晨光风铃》清脆电子（干练准时）", "keywords": "晨光,风铃,电子"},
+]
+
 PROVIDER_PRESETS: Dict[str, Dict[str, str]] = {
     "deepseek": {
         "label": "DeepSeek",
@@ -443,16 +465,24 @@ class ConfigStore:
             return False
 
     def add_manual_meeting(
-        self, title: str, start_epoch: int, duration_min: int = 30, location: str = ""
+        self,
+        title: str,
+        start_epoch: int,
+        duration_min: int = 30,
+        location: str = "",
+        alarm_song: str = "alarm_canon.ogg",
+        remind_before_min: int = 0,
     ) -> Dict[str, Any]:
         with self._lock:
             self._reload_if_changed()
             item = {
                 "id": uuid.uuid4().hex[:8],
-                "title": title.strip() or "临时会议",
+                "title": title.strip() or "日程提醒",
                 "start_epoch": int(start_epoch),
                 "end_epoch": int(start_epoch) + max(5, int(duration_min)) * 60,
                 "location": location.strip(),
+                "alarm_song": (alarm_song or "alarm_canon.ogg").strip(),
+                "remind_before_min": max(0, min(60, int(remind_before_min or 0))),
                 "source": "manual",
             }
             meetings: List[Dict[str, Any]] = self._data["calendar"].get("manual_meetings", [])
@@ -463,6 +493,26 @@ class ConfigStore:
             self._data["calendar"]["manual_meetings"] = meetings
             self.save()
             return item
+
+    def delete_meetings_by_keyword(self, keyword: str = "", clear_all: bool = False) -> int:
+        with self._lock:
+            self._reload_if_changed()
+            meetings = self._data["calendar"].get("manual_meetings", [])
+            before = len(meetings)
+            if clear_all:
+                self._data["calendar"]["manual_meetings"] = []
+            else:
+                kw = keyword.strip().lower()
+                kept = [
+                    m for m in meetings
+                    if kw not in str(m.get("title", "")).lower()
+                    and kw not in str(m.get("location", "")).lower()
+                ]
+                self._data["calendar"]["manual_meetings"] = kept
+            removed = before - len(self._data["calendar"]["manual_meetings"])
+            if removed > 0:
+                self.save()
+            return removed
 
     def delete_manual_meeting(self, meeting_id: str) -> bool:
         with self._lock:

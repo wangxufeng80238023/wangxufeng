@@ -180,27 +180,43 @@ JSON.stringify(out);
         with self._lock:
             combined = list(self._apple_events) + list(manual)
 
+        now_dt = datetime.fromtimestamp(now, tz=CST)
+        today_ord = now_dt.date().toordinal()
         active: List[Dict] = []
         for m in combined:
             st = int(m.get("start_epoch", 0))
             et = int(m.get("end_epoch", st + 1800))
             if et <= now:
                 continue
+            st_dt = datetime.fromtimestamp(st, tz=CST)
+            et_dt = datetime.fromtimestamp(et, tz=CST)
+            day_diff = st_dt.date().toordinal() - today_ord
+            if day_diff == 0:
+                day_label = "今天"
+            elif day_diff == 1:
+                day_label = "明天"
+            elif day_diff == 2:
+                day_label = "后天"
+            else:
+                day_label = st_dt.strftime("%m/%d")
             item = {
                 "id": str(m.get("id", f"m-{st}")),
                 "title": str(m.get("title", "日程"))[:48],
                 "start_epoch": st,
                 "end_epoch": et,
-                "start_str": datetime.fromtimestamp(st, tz=CST).strftime("%H:%M"),
-                "end_str": datetime.fromtimestamp(et, tz=CST).strftime("%H:%M"),
+                "day_label": day_label,
+                "start_str": st_dt.strftime("%H:%M"),
+                "end_str": et_dt.strftime("%H:%M"),
                 "location": str(m.get("location", ""))[:32],
+                "alarm_song": str(m.get("alarm_song") or "alarm_canon.ogg"),
+                "remind_before_min": int(m.get("remind_before_min", 0) or 0),
                 "source": str(m.get("source", "manual")),
                 "in_progress": st <= now < et,
             }
             active.append(item)
 
         active.sort(key=lambda x: (x["start_epoch"], x["end_epoch"]))
-        return active[:8]
+        return active[:12]
 
     def status(self) -> Dict:
         with self._lock:

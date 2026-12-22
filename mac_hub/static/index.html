@@ -152,15 +152,22 @@
         </div>
       </div>
 
+      <label>小冀播报声音（12 种高清神经语音 · 支持直接说“换男声 / 换云健 / 换东北话”）</label>
+      <div class="row">
+        <select id="ttsVoiceSelect" style="flex:2"></select>
+        <button class="sec" style="flex:0 0 auto" onclick="previewVoice()">试听声音</button>
+      </div>
+      <audio id="voicePreviewAudio" style="display:none"></audio>
+
       <label>系统提示词（System Prompt · 决定语音风格与回复规则）</label>
       <textarea id="sysPromptInput" rows="4" placeholder="输入自定义角色与回复要求..."></textarea>
 
       <details>
-        <summary>▸ 云端语音识别（ASR）与播报音色（TTS）设置</summary>
+        <summary>▸ 云端语音识别（ASR）与播报引擎高级设置</summary>
         <label>语音识别方案（远程云端推荐：硅基流动免费 SenseVoiceSmall）</label>
         <select id="asrPresetSelect" onchange="applyAsrPreset()"></select>
 
-        <label>语音识别 API Key（如硅基流动 sk-...，仅云端语音识别需要）</label>
+        <label>语音识别 API Key（如硅基流动 Key，仅云端语音识别需要）</label>
         <input id="asrKeyInput" type="password" placeholder="硅基流动免费 API Key（siliconflow.cn 获取）" />
 
         <div class="row">
@@ -174,24 +181,11 @@
           </div>
         </div>
 
-        <div class="row">
-          <div>
-            <label>语音播报引擎（TTS）</label>
-            <select id="ttsEngineSelect">
-              <option value="edge_tts">微软免费神经语音 edge-tts（云端/Mac通用）</option>
-              <option value="macos_say">Mac 本地语音 say（仅本机 Mac）</option>
-            </select>
-          </div>
-          <div>
-            <label>edge-tts 音色</label>
-            <select id="ttsVoiceSelect">
-              <option value="zh-CN-XiaoxiaoNeural">晓晓（温柔清晰女声）</option>
-              <option value="zh-CN-YunxiNeural">云希（干练男声）</option>
-              <option value="zh-CN-XiaoyiNeural">晓伊（知性女声）</option>
-              <option value="zh-CN-YunjianNeural">云健（稳重播音男声）</option>
-            </select>
-          </div>
-        </div>
+        <label>语音播报引擎（TTS）</label>
+        <select id="ttsEngineSelect">
+          <option value="edge_tts">微软免费神经语音 edge-tts（推荐·支持 12 种音色）</option>
+          <option value="macos_say">Mac 本地语音 say（仅本机 Mac）</option>
+        </select>
       </details>
 
       <div class="checkline">
@@ -205,18 +199,34 @@
       <div class="sub" id="llmTestOut" style="margin-top:8px"></div>
     </div>
 
-    <!-- Card 3: Meeting Countdown & Calendar -->
+    <!-- Card 3: Rich Schedule Entry & Musical Alarm Reminders -->
     <div class="card">
       <h2>
-        <span>3. 日程 / 会议倒计时</span>
-        <button class="sec" onclick="syncCal()">同步日历</button>
+        <span>3. 日程录入与闹钟歌曲提醒</span>
+        <div style="display:flex;gap:6px">
+          <button class="green" onclick="testAlarmSong()">让小冀试放铃声</button>
+          <button class="sec" onclick="syncCal()">刷新</button>
+        </div>
       </h2>
-      <div class="sub" id="calStatus">正在同步...</div>
+      <div class="sub">可直接语音说 <b>“明天上午9点半去903室开会”</b> / <b>“5分钟后提醒我回电话”</b> / <b>“今天有什么日程”</b>，到点自动响闹钟歌曲（轻点屏幕停止）！</div>
+      <div class="sub" id="calStatus" style="margin-top:4px"></div>
       <div class="row" style="margin-top:10px">
-        <input id="mTitle" placeholder="会议名称，如：周例会" style="flex:2" />
+        <input id="mTitle" placeholder="日程/提醒内容，如：周例会 / 交汇报材料" style="flex:2" />
+        <input id="mLoc" placeholder="地点/备注（选填）" style="flex:1.1" />
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="mDate" type="date" style="flex:1.2" />
         <input id="mTime" type="time" style="flex:1" />
-        <input id="mDur" type="number" value="30" min="5" max="240" style="flex:0 0 70px" title="时长(分钟)" />
-        <button style="flex:0 0 auto" onclick="addMeeting()">添加</button>
+        <select id="mLead" style="flex:1">
+          <option value="0">准点响铃</option>
+          <option value="5">提前 5 分钟</option>
+          <option value="10">提前 10 分钟</option>
+          <option value="15">提前 15 分钟</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <select id="mSong" style="flex:2"></select>
+        <button style="flex:0 0 auto" onclick="addMeeting()">录入日程提醒</button>
       </div>
       <div class="list" id="meetingList"></div>
     </div>
@@ -239,7 +249,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-let CFG = null, PRESETS = {}, ASR_PRESETS = {};
+let CFG = null, PRESETS = {}, ASR_PRESETS = {}, TTS_VOICES = [], ALARM_SONGS = [];
 let ALL_CONTACTS = [], LAST_CONTACTS_SIG = '', POLL_TIMER = null;
 
 function toast(msg) {
@@ -289,6 +299,12 @@ async function loadAll() {
   if (cRes.status === 401 || sRes.status === 401) { await boot(); return; }
   const cData = await cRes.json(); const sData = await sRes.json();
   CFG = cData.config; PRESETS = cData.presets; ASR_PRESETS = cData.asr_presets || {};
+  TTS_VOICES = cData.tts_voices || []; ALARM_SONGS = cData.alarm_songs || [];
+  const dIn = document.getElementById('mDate');
+  if (dIn && !dIn.value) {
+    const now = new Date();
+    dIn.value = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+  }
   renderConfig(); renderStatus(sData);
 }
 
@@ -312,7 +328,15 @@ function renderConfig() {
 
   const tts = CFG.tts || {};
   document.getElementById('ttsEngineSelect').value = tts.engine || 'edge_tts';
-  document.getElementById('ttsVoiceSelect').value = tts.edge_voice || 'zh-CN-XiaoxiaoNeural';
+  const vSel = document.getElementById('ttsVoiceSelect');
+  if (TTS_VOICES.length) {
+    vSel.innerHTML = TTS_VOICES.map(v =>
+      `<option value="${v.id}" ${(tts.edge_voice||'zh-CN-XiaoxiaoNeural')===v.id?'selected':''}>${v.label}</option>`).join('');
+  }
+  const sSel = document.getElementById('mSong');
+  if (sSel && ALARM_SONGS.length) {
+    sSel.innerHTML = ALARM_SONGS.map(s => `<option value="${s.id}">${s.label}</option>`).join('');
+  }
 }
 
 function applyPreset() {
@@ -431,16 +455,44 @@ async function testLlm() {
   out.textContent = (r.ok ? '✅ 连通成功：' : '❌ 失败：') + r.reply + (r.error ? ' ('+r.error+')' : '');
 }
 
+async function previewVoice() {
+  const voice = document.getElementById('ttsVoiceSelect').value;
+  toast('正在合成试听音频...');
+  const res = await fetch('/api/tts/preview', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({voice})
+  });
+  if (!res.ok) { toast('试听失败，请稍后重试'); return; }
+  const blob = await res.blob();
+  const audio = document.getElementById('voicePreviewAudio');
+  audio.src = URL.createObjectURL(blob);
+  audio.play();
+}
+
+async function testAlarmSong() {
+  const song = document.getElementById('mSong')?.value || 'alarm_canon.ogg';
+  await fetch('/api/alarm/test', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({song})
+  });
+  toast('已推送闹钟歌曲到小冀！点小冀屏幕或按顶部按键即可停止');
+}
+
 async function addMeeting() {
-  const title = document.getElementById('mTitle').value.trim() || '工作会议';
+  const title = document.getElementById('mTitle').value.trim() || '工作日程';
+  const date = document.getElementById('mDate').value;
   const start_time = document.getElementById('mTime').value;
-  const duration_min = parseInt(document.getElementById('mDur').value || '30', 10);
+  const location = document.getElementById('mLoc').value.trim();
+  const remind_before_min = parseInt(document.getElementById('mLead').value || '0', 10);
+  const alarm_song = document.getElementById('mSong').value || 'alarm_canon.ogg';
+  if (!start_time) { toast('请选择提醒时间'); return; }
   await fetch('/api/meetings', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({title, start_time, duration_min})
+    body: JSON.stringify({title, date, start_time, location, remind_before_min, alarm_song, duration_min: 30})
   });
   document.getElementById('mTitle').value = '';
-  toast('日程已同步至 EchoEar'); refreshStatus();
+  document.getElementById('mLoc').value = '';
+  toast('日程提醒已同步至小冀，到点自动响闹钟歌曲！'); refreshStatus();
 }
 
 async function delMeeting(id) {
@@ -533,9 +585,10 @@ function renderStatus(s) {
   document.getElementById('calStatus').textContent = s.calendar_sync.message || '';
   const mBox = document.getElementById('meetingList');
   const ms = s.snapshot.meetings || [];
+  const songMap = Object.fromEntries((s.alarm_songs || ALARM_SONGS).map(x => [x.id, x.label.split('（')[0]]));
   mBox.innerHTML = ms.map(m =>
-    `<div class="item"><div><b>${m.start_str}–${m.end_str} ${m.title}</b><div class="sub">${m.source==='manual'?'手动添加':'Apple 日历'}${m.in_progress?' · 进行中':''}</div></div>${m.source==='manual'?`<button class="danger" onclick="delMeeting('${m.id}')">删除</button>`:''}</div>`
-  ).join('') || '<div class="sub">今日暂无后续会议</div>';
+    `<div class="item"><div><b>${m.day_label||''} ${m.start_str} ${m.title}</b><div class="sub">${m.location?m.location+' · ':''}${songMap[m.alarm_song]||'《卡农》'}${m.remind_before_min?` · 提前${m.remind_before_min}分`:' · 准点'}${m.in_progress?' · 进行中':''}</div></div>${m.source==='manual'?`<button class="danger" onclick="delMeeting('${m.id}')">删</button>`:''}</div>`
+  ).join('') || '<div class="sub">暂无待提醒日程，可在上方录入或直接语音告诉小冀</div>';
 
   const cBox = document.getElementById('chatLog');
   const chats = s.chat_history || [];
