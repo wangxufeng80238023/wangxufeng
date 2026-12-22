@@ -24,6 +24,7 @@ from phonebook import (
     try_handle_phone_voice_query,
 )
 from voice_pipeline import (
+    OpusStreamVad,
     call_user_llm,
     copy_to_mac_clipboard,
     decode_opus_frames_to_wav,
@@ -393,114 +394,138 @@ async def voice_ws(ws: WebSocket):
     session_id = uuid.uuid4().hex[:8]
     sample_rate = 16000
     frame_duration = 60
-    opus_buffer: List[bytes] = []
+    vad = OpusStreamVad(sample_rate, frame_duration)
     listening = False
+    speaking = False
+    listen_mode = "auto"
+    ignore_until = 0.0
     processing_task: Optional[asyncio.Task] = None
 
     async def send_tts_response(reply_text: str, clipboard_override: Optional[str] = None):
-        cfg = state.config_store.get()
-        clip_txt = clipboard_override if clipboard_override is not None else reply_text
-        if cfg.get("llm", {}).get("copy_reply_to_clipboard", True) and clip_txt:
-            copy_to_mac_clipboard(clip_txt)
+        nonlocal speaking, ignore_until, listening
+        speaking = True
+        try:
+            cfg = state.config_store.get()
+            clip_txt = clipboard_override if clipboard_override is not None else reply_text
+            if cfg.get("llm", {}).get("copy_reply_to_clipboard", True) and clip_txt:
+                copy_to_mac_clipboard(clip_txt)
 
-        await ws.send_text(json.dumps({"type": "tts", "state": "start", "session_id": session_id}))
-        await ws.send_text(
-            json.dumps(
-                {
-                    "type": "tts",
-                    "state": "sentence_start",
-                    "text": reply_text,
-                    "session_id": session_id,
-                },
-                ensure_ascii=False,
-            )
-        )
-        frames = await asyncio.to_thread(synthesize_tts_opus_frames, reply_text, cfg.get("tts", {}))
-        # Pre-buffer burst first 14 frames (~840ms) so cross-region cloud jitter never starves ESP32 audio!
-        for idx, frame in enumerate(frames):
-            await ws.send_bytes(frame)
-            if idx < 14:
-                await asyncio.sleep(0.004)
-            else:
-                await asyncio.sleep(0.044)
-        # Wait briefly for buffered frames to finish playing cleanly on ESP32 before tts stop
-        await asyncio.sleep(0.35)
-        await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
-
-    async def handle_user_utterance(raw_frames: List[bytes], text_override: Optional[str] = None):
-        cfg = state.config_store.get()
-        user_text = (text_override or "").strip()
-
-        if not user_text:
-            if len(raw_frames) < 4:
-                await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
-                return
-            wav_bytes = await asyncio.to_thread(
-                decode_opus_frames_to_wav, raw_frames, sample_rate, frame_duration
-            )
-            if not wav_bytes:
-                await send_tts_response("音频解码失败，请再说一次。")
-                return
-            user_text, asr_err = await transcribe_wav(wav_bytes, cfg)
-            if not user_text:
-                await send_tts_response(asr_err or "没有听清，请再说一遍。")
-                return
-
-        await ws.send_text(
-            json.dumps({"type": "stt", "text": user_text, "session_id": session_id}, ensure_ascii=False)
-        )
-
-        clip_override: Optional[str] = None
-
-        # Priority 0: Voice-on-the-fly TTS Voice Switching ('换个声音' / '换男声' / '换云健' / '换东北话')
-        cur_voice = cfg.get("tts", {}).get("edge_voice") or "zh-CN-XiaoxiaoNeural"
-        vs_res = try_handle_voice_switch_command(user_text, cur_voice, TTS_VOICES)
-        if vs_res is not None:
-            new_voice_id, reply = vs_res
-            state.config_store.update({"tts": {"engine": "edge_tts", "edge_voice": new_voice_id}})
-            state.notify_change()
-        else:
-            # Priority 1: Bidirectional Phonebook Lookup (voice-only crisp readback!)
-            phone_res = try_handle_phone_voice_query(user_text, state.config_store.get_contacts())
-            if phone_res is not None:
-                state.push_phone_lookup(phone_res)
-                reply = phone_res["reply"]
-                clip_override = phone_res.get("clipboard_text") or ""
-            else:
-                # Priority 2: Schedule Query or Deletion ('今天有什么日程' / '取消周例会')
-                sched_msg = try_handle_schedule_query_or_delete(
-                    user_text, state.config_store, state.calendar_sync
+            await ws.send_text(json.dumps({"type": "tts", "state": "start", "session_id": session_id}))
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "tts",
+                        "state": "sentence_start",
+                        "text": reply_text,
+                        "session_id": session_id,
+                    },
+                    ensure_ascii=False,
                 )
-                if sched_msg is not None:
-                    state.notify_change()
-                    reply = sched_msg
+            )
+            frames = await asyncio.to_thread(synthesize_tts_opus_frames, reply_text, cfg.get("tts", {}))
+            # Pre-buffer burst first 14 frames (~840ms) so cross-region cloud jitter never starves ESP32 audio!
+            for idx, frame in enumerate(frames):
+                await ws.send_bytes(frame)
+                if idx < 14:
+                    await asyncio.sleep(0.004)
                 else:
-                    # Priority 3: Rich Voice Schedule / Musical Alarm Add
-                    parsed_m = try_parse_voice_meeting_command(user_text)
-                    if parsed_m:
-                        item = state.config_store.add_manual_meeting(
-                            parsed_m["title"],
-                            parsed_m["start_epoch"],
-                            parsed_m["duration_min"],
-                            alarm_song=parsed_m["alarm_song"],
-                            remind_before_min=parsed_m["remind_before_min"],
-                        )
-                        state.notify_change()
-                        st_dt = datetime.fromtimestamp(item["start_epoch"], tz=CST)
-                        now_dt = datetime.now(CST)
-                        dd = st_dt.date().toordinal() - now_dt.date().toordinal()
-                        day_s = "今天" if dd == 0 else ("明天" if dd == 1 else ("后天" if dd == 2 else st_dt.strftime("%m月%d日")))
-                        lead_s = f"，提前{item['remind_before_min']}分钟" if item.get("remind_before_min") else "，准点"
-                        reply = f"好的，已录入{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
-                    else:
-                        # Priority 4: User's own LLM API Key
-                        ctx = state.build_llm_context_summary()
-                        reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
+                    await asyncio.sleep(0.044)
+            # Wait briefly for buffered frames to finish playing cleanly on ESP32 before tts stop
+            await asyncio.sleep(0.35)
+            await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
+        finally:
+            vad.reset()
+            speaking = False
+            ignore_until = time.monotonic() + 0.45
+            # In auto/realtime mode Xiaozhi transitions Speaking -> Listening without re-sending 'listen start'
+            if listen_mode != "manual":
+                listening = True
 
-        state.chat_history.append({"role": "user", "content": user_text})
-        state.chat_history.append({"role": "assistant", "content": reply})
-        state.chat_history = state.chat_history[-20:]
-        await send_tts_response(reply, clipboard_override=clip_override)
+    async def handle_user_utterance(
+        wav_bytes: Optional[bytes] = None, text_override: Optional[str] = None
+    ):
+        nonlocal speaking, ignore_until, listening
+        speaking = True
+        try:
+            cfg = state.config_store.get()
+            user_text = (text_override or "").strip()
+
+            if not user_text:
+                if not wav_bytes or len(wav_bytes) < 1600:
+                    speaking = False
+                    vad.reset()
+                    if listen_mode != "manual":
+                        listening = True
+                    return
+                user_text, asr_err = await transcribe_wav(wav_bytes, cfg)
+                if not user_text:
+                    await send_tts_response(asr_err or "没有听清，请再说一遍。")
+                    return
+
+            await ws.send_text(
+                json.dumps({"type": "stt", "text": user_text, "session_id": session_id}, ensure_ascii=False)
+            )
+
+            clip_override: Optional[str] = None
+
+            # Priority 0: Voice-on-the-fly TTS Voice Switching ('换个声音' / '换男声' / '换云健' / '换东北话')
+            cur_voice = cfg.get("tts", {}).get("edge_voice") or "zh-CN-XiaoxiaoNeural"
+            vs_res = try_handle_voice_switch_command(user_text, cur_voice, TTS_VOICES)
+            if vs_res is not None:
+                new_voice_id, reply = vs_res
+                state.config_store.update({"tts": {"engine": "edge_tts", "edge_voice": new_voice_id}})
+                state.notify_change()
+            else:
+                # Priority 1: Bidirectional Phonebook Lookup (voice-only crisp readback!)
+                phone_res = try_handle_phone_voice_query(user_text, state.config_store.get_contacts())
+                if phone_res is not None:
+                    state.push_phone_lookup(phone_res)
+                    reply = phone_res["reply"]
+                    clip_override = phone_res.get("clipboard_text") or ""
+                else:
+                    # Priority 2: Schedule Query or Deletion ('今天有什么日程' / '取消周例会')
+                    sched_msg = try_handle_schedule_query_or_delete(
+                        user_text, state.config_store, state.calendar_sync
+                    )
+                    if sched_msg is not None:
+                        state.notify_change()
+                        reply = sched_msg
+                    else:
+                        # Priority 3: Rich Voice Schedule / Musical Alarm Add
+                        parsed_m = try_parse_voice_meeting_command(user_text)
+                        if parsed_m:
+                            item = state.config_store.add_manual_meeting(
+                                parsed_m["title"],
+                                parsed_m["start_epoch"],
+                                parsed_m["duration_min"],
+                                alarm_song=parsed_m["alarm_song"],
+                                remind_before_min=parsed_m["remind_before_min"],
+                            )
+                            state.notify_change()
+                            st_dt = datetime.fromtimestamp(item["start_epoch"], tz=CST)
+                            now_dt = datetime.now(CST)
+                            dd = st_dt.date().toordinal() - now_dt.date().toordinal()
+                            day_s = "今天" if dd == 0 else ("明天" if dd == 1 else ("后天" if dd == 2 else st_dt.strftime("%m月%d日")))
+                            lead_s = f"，提前{item['remind_before_min']}分钟" if item.get("remind_before_min") else "，准点"
+                            reply = f"好的，已录入{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
+                        else:
+                            # Priority 4: User's own LLM API Key
+                            ctx = state.build_llm_context_summary()
+                            reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
+
+            state.chat_history.append({"role": "user", "content": user_text})
+            state.chat_history.append({"role": "assistant", "content": reply})
+            state.chat_history = state.chat_history[-20:]
+            await send_tts_response(reply, clipboard_override=clip_override)
+        except asyncio.CancelledError:
+            speaking = False
+            raise
+        except Exception as e:
+            speaking = False
+            ignore_until = time.monotonic() + 0.3
+            if listen_mode != "manual":
+                listening = True
+            print(f"[voice_ws] handle_user_utterance error: {e}", flush=True)
 
     try:
         while True:
@@ -508,13 +533,21 @@ async def voice_ws(ws: WebSocket):
             if msg["type"] == "websocket.disconnect":
                 break
             if msg.get("bytes") is not None:
-                if listening:
-                    opus_buffer.append(msg["bytes"])
-                    if len(opus_buffer) >= 200:
+                if listening and not speaking and time.monotonic() >= ignore_until:
+                    vad.push(msg["bytes"])
+                    # Auto/realtime end-of-speech trigger (~0.72s silence after talking!)
+                    if listen_mode != "manual" and vad.should_commit():
+                        wav_bytes = vad.pop_wav_and_reset()
                         listening = False
-                        frames_copy = list(opus_buffer)
-                        opus_buffer.clear()
-                        processing_task = asyncio.create_task(handle_user_utterance(frames_copy))
+                        speaking = True
+                        processing_task = asyncio.create_task(
+                            handle_user_utterance(wav_bytes=wav_bytes)
+                        )
+                    elif not vad.in_speech and vad.total_frames >= 120:
+                        # Avoid unbounded RAM if silent for a long stretch; keep noise floor fresh
+                        nf = vad.noise_floor
+                        vad.reset()
+                        vad.noise_floor = nf
                 continue
 
             text_data = msg.get("text")
@@ -530,6 +563,8 @@ async def voice_ws(ws: WebSocket):
                 ap = payload.get("audio_params", {})
                 sample_rate = int(ap.get("sample_rate", 16000))
                 frame_duration = int(ap.get("frame_duration", 60))
+                vad.close()
+                vad = OpusStreamVad(sample_rate, frame_duration)
                 await ws.send_text(
                     json.dumps(
                         {
@@ -548,29 +583,42 @@ async def voice_ws(ws: WebSocket):
             elif mtype == "listen":
                 st = payload.get("state")
                 if st == "start":
-                    opus_buffer.clear()
-                    listening = True
+                    listen_mode = str(payload.get("mode") or "auto")
+                    if not speaking:
+                        vad.reset()
+                        listening = True
                 elif st == "stop":
                     listening = False
-                    frames_copy = list(opus_buffer)
-                    opus_buffer.clear()
+                    wav_bytes = vad.pop_wav_and_reset()
                     if processing_task and not processing_task.done():
                         processing_task.cancel()
-                    processing_task = asyncio.create_task(handle_user_utterance(frames_copy))
+                    if wav_bytes:
+                        speaking = True
+                        processing_task = asyncio.create_task(
+                            handle_user_utterance(wav_bytes=wav_bytes)
+                        )
                 elif st == "detect":
                     wake_txt = str(payload.get("text") or "").strip()
+                    vad.reset()
+                    listening = False
+                    if processing_task and not processing_task.done():
+                        processing_task.cancel()
                     if wake_txt and len(wake_txt) > 6:
-                        processing_task = asyncio.create_task(handle_user_utterance([], text_override=wake_txt))
+                        processing_task = asyncio.create_task(
+                            handle_user_utterance(text_override=wake_txt)
+                        )
                     else:
                         processing_task = asyncio.create_task(send_tts_response("小冀在呢，请讲。"))
             elif mtype == "abort":
                 listening = False
-                opus_buffer.clear()
+                speaking = False
+                vad.reset()
                 if processing_task and not processing_task.done():
                     processing_task.cancel()
     except WebSocketDisconnect:
         pass
     finally:
+        vad.close()
         if processing_task and not processing_task.done():
             processing_task.cancel()
 

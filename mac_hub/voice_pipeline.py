@@ -1,5 +1,9 @@
 import asyncio
 import base64
+import ctypes
+import ctypes.util
+import io
+import math
 import os
 import re
 import shutil
@@ -8,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -214,6 +219,181 @@ def decode_opus_frames_to_wav(
                     os.remove(p)
             except Exception:
                 pass
+
+
+# =============================================================================
+# Real-time zero-subprocess libopus decoder + adaptive RMS VAD (for auto/realtime mode!)
+# =============================================================================
+
+_OPUS_LIB = None
+_OPUS_LIB_TRIED = False
+
+
+def _load_libopus():
+    global _OPUS_LIB, _OPUS_LIB_TRIED
+    if _OPUS_LIB_TRIED:
+        return _OPUS_LIB
+    _OPUS_LIB_TRIED = True
+    candidates = [
+        ctypes.util.find_library("opus"),
+        "libopus.so.0",
+        "libopus.so",
+        "/usr/lib/x86_64-linux-gnu/libopus.so.0",
+        "/usr/lib/aarch64-linux-gnu/libopus.so.0",
+        "/opt/homebrew/lib/libopus.dylib",
+        "/opt/homebrew/lib/libopus.0.dylib",
+        "/usr/local/lib/libopus.dylib",
+    ]
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            lib.opus_decoder_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            lib.opus_decoder_create.restype = ctypes.c_void_p
+            lib.opus_decoder_destroy.argtypes = [ctypes.c_void_p]
+            lib.opus_decoder_destroy.restype = None
+            lib.opus_decode.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int16),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.opus_decode.restype = ctypes.c_int
+            _OPUS_LIB = lib
+            return lib
+        except Exception:
+            continue
+    return None
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+class OpusStreamVad:
+    """
+    Real-time streaming Opus decoder + adaptive silence/end-of-speech detector.
+    Detects end-of-speech ~0.72s after user finishes talking (crucial for Xiaozhi auto/realtime mode!).
+    """
+
+    def __init__(self, sample_rate: int = 16000, frame_duration_ms: int = 60):
+        self.sample_rate = sample_rate
+        self.frame_duration_ms = frame_duration_ms
+        self.max_frame_samples = max(960, int(sample_rate * 0.12))
+        self._lib = _load_libopus()
+        self._dec = None
+        if self._lib is not None:
+            err = ctypes.c_int(0)
+            self._dec = self._lib.opus_decoder_create(sample_rate, 1, ctypes.byref(err))
+            if err.value != 0:
+                self._dec = None
+        self._pcm_out = (ctypes.c_int16 * self.max_frame_samples)()
+        self.reset()
+
+    def close(self) -> None:
+        if self._dec and self._lib:
+            try:
+                self._lib.opus_decoder_destroy(self._dec)
+            except Exception:
+                pass
+            self._dec = None
+
+    def reset(self) -> None:
+        self.raw_frames: List[bytes] = []
+        self.pre_roll_pcm: List[bytes] = []
+        self.speech_pcm = bytearray()
+        self.total_frames: int = 0
+        self.speech_frames: int = 0
+        self.silence_frames: int = 0
+        self.in_speech: bool = False
+        self.noise_floor: float = 240.0
+
+    def push(self, opus_packet: bytes) -> None:
+        self.raw_frames.append(opus_packet)
+        self.total_frames += 1
+
+        if self._dec and self._lib:
+            nsamp = self._lib.opus_decode(
+                self._dec,
+                opus_packet,
+                len(opus_packet),
+                self._pcm_out,
+                self.max_frame_samples,
+                0,
+            )
+            if nsamp > 0:
+                pcm_bytes = ctypes.string_at(self._pcm_out, nsamp * 2)
+                samples = struct.unpack(f"<{nsamp}h", pcm_bytes)
+                # Fast RMS calculation on every 2nd sample
+                sq = 0
+                cnt = 0
+                for s in samples[::2]:
+                    sq += s * s
+                    cnt += 1
+                rms = math.sqrt(sq / max(1, cnt))
+
+                # Adaptive speech threshold above room noise floor
+                thresh = max(420.0, min(2200.0, self.noise_floor * 2.5))
+                if rms >= thresh:
+                    if not self.in_speech:
+                        self.in_speech = True
+                        for pre in self.pre_roll_pcm:
+                            self.speech_pcm.extend(pre)
+                        self.pre_roll_pcm.clear()
+                    self.speech_pcm.extend(pcm_bytes)
+                    self.speech_frames += 1
+                    self.silence_frames = 0
+                else:
+                    if not self.in_speech:
+                        # Adapt noise floor gently during quiet lead-in
+                        self.noise_floor = self.noise_floor * 0.85 + min(rms, 900.0) * 0.15
+                        self.pre_roll_pcm.append(pcm_bytes)
+                        if len(self.pre_roll_pcm) > 4:
+                            self.pre_roll_pcm.pop(0)
+                    else:
+                        self.speech_pcm.extend(pcm_bytes)
+                        self.silence_frames += 1
+                return
+
+        # Fallback heuristic if libopus C library is unavailable (uses VBR packet length)
+        if len(opus_packet) >= 55:
+            self.in_speech = True
+            self.speech_frames += 1
+            self.silence_frames = 0
+        elif self.in_speech:
+            self.silence_frames += 1
+
+    def should_commit(self) -> bool:
+        # Commit ~0.72s (12 * 60ms) after user finishes speaking (>= 0.24s speech)
+        if self.in_speech and self.speech_frames >= 4 and self.silence_frames >= 12:
+            return True
+        # Hard safety cap (~10.8s single utterance) so long monologues still process
+        if self.in_speech and len(self.raw_frames) >= 180:
+            return True
+        return False
+
+    def has_speech(self) -> bool:
+        return self.speech_frames >= 3 or (not self._dec and len(self.raw_frames) >= 6)
+
+    def pop_wav_and_reset(self) -> Optional[bytes]:
+        wav_bytes: Optional[bytes] = None
+        if self._dec and len(self.speech_pcm) >= 3200:
+            wav_bytes = pcm16_to_wav_bytes(bytes(self.speech_pcm), self.sample_rate)
+        elif len(self.raw_frames) >= 4:
+            wav_bytes = decode_opus_frames_to_wav(
+                list(self.raw_frames), self.sample_rate, self.frame_duration_ms
+            )
+        self.reset()
+        return wav_bytes
 
 
 def synthesize_tts_opus_frames(text: str, tts_cfg: Dict) -> List[bytes]:
