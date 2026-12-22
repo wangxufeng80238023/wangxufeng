@@ -515,7 +515,7 @@ async def voice_ws(ws: WebSocket):
                     if wake_txt and len(wake_txt) > 6:
                         processing_task = asyncio.create_task(handle_user_utterance([], text_override=wake_txt))
                     else:
-                        processing_task = asyncio.create_task(send_tts_response("在呢，请讲。"))
+                        processing_task = asyncio.create_task(send_tts_response("小冀在呢，请讲。"))
             elif mtype == "abort":
                 listening = False
                 opus_buffer.clear()

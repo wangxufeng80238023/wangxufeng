@@ -9,3 +9,4 @@ mac_hub/__pycache__/
 .DS_Store
 sdkconfig.echoear
 sdkconfig.echoear.old
+sdkconfig.defaults.echoear

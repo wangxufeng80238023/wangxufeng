@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EchoEar 桌面工作副驾 · 控制台</title>
+  <title>小冀 · 桌面工作副驾控制台</title>
   <style>
     :root {
       --bg: #090d16; --card: #111827; --border: #1f2937;
@@ -70,7 +70,7 @@
 
 <div class="login-mask" id="loginMask">
   <div class="login-box">
-    <h2 style="margin:0 0 8px">EchoEar 远程控制台登录</h2>
+    <h2 style="margin:0 0 8px">小冀 · 远程控制台登录</h2>
     <div class="sub">该服务已开启隐私保护锁，请输入管理密码解锁电话本与模型配置。</div>
     <label>管理密码（ADMIN_PASSWORD）</label>
     <input id="loginPw" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()" />
@@ -82,11 +82,11 @@
 <div class="wrap" id="appWrap" style="display:none">
   <header>
     <div>
-      <h1>EchoEar 桌面工作副驾</h1>
+      <h1>小冀 · 桌面工作副驾</h1>
       <div class="sub" id="otaInfo">正在读取连接地址...</div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-      <span class="pill" id="devBadge">EchoEar 等待连接</span>
+      <span class="pill" id="devBadge">小冀等待连接</span>
       <span class="pill ok" id="pbBadge">电话本 0 人</span>
       <span class="pill" id="syncBadge" style="display:none"></span>
       <button class="sec" id="logoutBtn" style="display:none;padding:4px 10px;font-size:12px" onclick="doLogout()">锁屏退出</button>
@@ -99,7 +99,7 @@
       <h2>
         <span>1. 工作电话本（正查号码 / 尾号反查机主）</span>
       </h2>
-      <div class="sub">对着 EchoEar 说 <b>“查一下胡志文电话”</b>、<b>“2031 是谁”</b> 或 <b>“903室是谁”</b>，结果立刻播报+大字显示圆屏！</div>
+      <div class="sub">喊一声 <b>“你好小冀”</b> 或点屏幕按钮，说 <b>“查一下胡志文电话”</b>、<b>“2031 是谁”</b>、<b>“903室是谁”</b>，结果立刻播报+大字显示圆屏！</div>
 
       <label>双向快查（姓名/部门/职务查号码，或分机/尾号/房间反查）</label>
       <div class="row">
@@ -507,7 +507,7 @@ function renderContacts() {
 function renderStatus(s) {
   document.getElementById('otaInfo').innerHTML = `EchoEar OTA 地址：<code>${s.ota_url}</code>`;
   const db = document.getElementById('devBadge');
-  db.textContent = s.device.online ? `EchoEar 在线 (${s.device.ip})` : 'EchoEar 等待连接';
+  db.textContent = s.device.online ? `小冀在线 (${s.device.ip})` : '小冀等待连接';
   db.className = 'pill ' + (s.device.online ? 'ok' : 'warn');
 
   const allC = s.all_contacts || [];
@@ -540,7 +540,7 @@ function renderStatus(s) {
   const cBox = document.getElementById('chatLog');
   const chats = s.chat_history || [];
   cBox.innerHTML = chats.slice().reverse().map(c =>
-    `<div class="item"><div><b>${c.role==='user'?'我':'EchoEar'}：</b>${c.content}</div></div>`
+    `<div class="item"><div><b>${c.role==='user'?'我':'小冀'}：</b>${c.content}</div></div>`
   ).join('') || '<div class="sub">暂无语音记录</div>';
 }
 
