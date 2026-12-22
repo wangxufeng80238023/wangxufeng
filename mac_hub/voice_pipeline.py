@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import os
 import re
@@ -13,9 +14,48 @@ from typing import Dict, List, Optional, Tuple
 
 import httpx
 
+try:
+    import edge_tts as _edge_tts_mod
+except Exception:
+    _edge_tts_mod = None
+
 CST = timezone(timedelta(hours=8))
 FFMPEG_BIN = "/opt/homebrew/bin/ffmpeg" if os.path.exists("/opt/homebrew/bin/ffmpeg") else (shutil.which("ffmpeg") or "ffmpeg")
 APPLE_ASR_BIN = str(Path(__file__).resolve().parent / "apple_asr")
+_SHARED_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _SHARED_HTTP_CLIENT
+    if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(25.0, connect=8.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _SHARED_HTTP_CLIENT
+
+
+def _render_edge_tts_to_file(text: str, voice: str, out_mp3: str) -> bool:
+    """Uses in-process edge_tts library (saves ~500ms vs spawning Python CLI)."""
+    if _edge_tts_mod is not None:
+        try:
+            async def _go():
+                comm = _edge_tts_mod.Communicate(text=text, voice=voice, rate="+8%")
+                await comm.save(out_mp3)
+
+            asyncio.run(_go())
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 100:
+                return True
+        except Exception:
+            pass
+    edge_bin = shutil.which("edge-tts")
+    cmd = (
+        [edge_bin, "--voice", voice, "--rate=+8%", "--text", text, "--write-media", out_mp3]
+        if edge_bin
+        else [sys.executable, "-m", "edge_tts", "--voice", voice, "--rate=+8%", "--text", text, "--write-media", out_mp3]
+    )
+    proc = subprocess.run(cmd, capture_output=True, timeout=18.0)
+    return proc.returncode == 0 and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 100
 
 
 # =============================================================================
@@ -198,14 +238,7 @@ def synthesize_tts_opus_frames(text: str, tts_cfg: Dict) -> List[bytes]:
         if engine == "edge_tts":
             mp3_path = os.path.join(td, "speech.mp3")
             voice = tts_cfg.get("edge_voice", "zh-CN-XiaoxiaoNeural")
-            edge_bin = shutil.which("edge-tts")
-            cmd = (
-                [edge_bin, "--voice", voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
-                if edge_bin
-                else [sys.executable, "-m", "edge_tts", "--voice", voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
-            )
-            proc = subprocess.run(cmd, capture_output=True, timeout=18.0)
-            if proc.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100:
+            if _render_edge_tts_to_file(clean, voice, mp3_path):
                 src_audio = mp3_path
             elif sys.platform == "darwin":
                 engine = "macos_say"
@@ -301,13 +334,13 @@ async def transcribe_wav(wav_bytes: bytes, cfg: Dict) -> Tuple[str, Optional[str
             form_data = {"model": whisper_model}
             if "whisper" in whisper_model.lower():
                 form_data["language"] = "zh"
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                r = await client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {whisper_key}", "accept": "application/json"},
-                    data=form_data,
-                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                )
+            client = _get_http_client()
+            r = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {whisper_key}", "accept": "application/json"},
+                data=form_data,
+                files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+            )
             if r.status_code == 200:
                 txt = (r.json().get("text") or "").strip()
                 # Strip SenseVoice emotion/language tags if any appear (e.g. <|zh|><|NEUTRAL|>)
@@ -435,24 +468,24 @@ async def call_user_llm(
             messages = [{"role": "system", "content": sys_prompt}]
             messages.extend(history[-6:])
             messages.append({"role": "user", "content": user_text})
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                r = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model,
-                        "messages": messages,
-                        "temperature": 0.4,
-                        "max_tokens": 400,
-                    },
-                )
-                r.raise_for_status()
-                data = r.json()
-                reply = data["choices"][0]["message"]["content"].strip()
-                return (reply or "好的。"), None
+            client = _get_http_client()
+            r = await client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "temperature": 0.4,
+                    "max_tokens": 400,
+                },
+            )
+            r.raise_for_status()
+            data = r.json()
+            reply = data["choices"][0]["message"]["content"].strip()
+            return (reply or "好的。"), None
     except httpx.HTTPStatusError as e:
         detail = e.response.text[:160]
         return f"模型接口返回错误 {e.response.status_code}，请检查 API Key 或模型名。", detail
@@ -467,14 +500,7 @@ def synthesize_tts_mp3_bytes(text: str, edge_voice: str = "zh-CN-XiaoxiaoNeural"
         return None
     with tempfile.TemporaryDirectory(prefix="echoear_preview_") as td:
         mp3_path = os.path.join(td, "preview.mp3")
-        edge_bin = shutil.which("edge-tts")
-        cmd = (
-            [edge_bin, "--voice", edge_voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
-            if edge_bin
-            else [sys.executable, "-m", "edge_tts", "--voice", edge_voice, "--rate=+8%", "--text", clean, "--write-media", mp3_path]
-        )
-        proc = subprocess.run(cmd, capture_output=True, timeout=18.0)
-        if proc.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100:
+        if _render_edge_tts_to_file(clean, edge_voice, mp3_path):
             return Path(mp3_path).read_bytes()
     return None
 

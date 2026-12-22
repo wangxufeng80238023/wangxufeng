@@ -416,10 +416,15 @@ async def voice_ws(ws: WebSocket):
             )
         )
         frames = await asyncio.to_thread(synthesize_tts_opus_frames, reply_text, cfg.get("tts", {}))
-        for frame in frames:
+        # Pre-buffer burst first 14 frames (~840ms) so cross-region cloud jitter never starves ESP32 audio!
+        for idx, frame in enumerate(frames):
             await ws.send_bytes(frame)
-            await asyncio.sleep(0.056)
-        await asyncio.sleep(0.18)
+            if idx < 14:
+                await asyncio.sleep(0.004)
+            else:
+                await asyncio.sleep(0.044)
+        # Wait briefly for buffered frames to finish playing cleanly on ESP32 before tts stop
+        await asyncio.sleep(0.35)
         await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
 
     async def handle_user_utterance(raw_frames: List[bytes], text_override: Optional[str] = None):
