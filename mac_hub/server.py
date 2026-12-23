@@ -34,6 +34,7 @@ from voice_pipeline import (
     transcribe_wav,
     try_handle_schedule_query_or_delete,
     try_handle_voice_switch_command,
+    try_handle_weather_query,
     try_parse_voice_meeting_command,
 )
 
@@ -610,9 +611,14 @@ async def voice_ws(ws: WebSocket):
                             lead_s = f"，提前{item['remind_before_min']}分钟" if item.get("remind_before_min") else "，准点"
                             reply = f"好的，已设好{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
                         else:
-                            # Priority 4: User's own LLM API Key
-                            ctx = state.build_llm_context_summary()
-                            reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
+                            # Priority 3.5: Real-Time Weather Lookup (default 秦皇岛, supports any city)
+                            weather_reply = await try_handle_weather_query(user_text)
+                            if weather_reply is not None:
+                                reply = weather_reply
+                            else:
+                                # Priority 4: User's own LLM API Key
+                                ctx = state.build_llm_context_summary()
+                                reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
 
             state.chat_history.append({"role": "user", "content": user_text})
             state.chat_history.append({"role": "assistant", "content": reply})

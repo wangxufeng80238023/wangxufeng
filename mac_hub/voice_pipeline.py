@@ -1006,3 +1006,207 @@ def try_handle_schedule_query_or_delete(text: str, config_store, calendar_sync) 
         return f"{prefix}共有 {len(meetings)} 项日程：{'；'.join(parts)}。"
 
     return None
+
+
+# =============================================================================
+# Real-Time Live Weather Lookup (Free Open-Meteo API, default: 秦皇岛)
+# =============================================================================
+
+_CITY_COORDS: Dict[str, Tuple[float, float]] = {
+    "秦皇岛": (39.9354, 119.6005),
+    "海港": (39.9354, 119.6005),
+    "北戴河": (39.8351, 119.4846),
+    "山海关": (40.0012, 119.7756),
+    "抚宁": (39.8870, 119.2405),
+    "昌黎": (39.7089, 119.1656),
+    "卢龙": (39.8920, 118.8819),
+    "青龙": (40.4060, 118.9547),
+    "北京": (39.9042, 116.4074),
+    "天津": (39.3434, 117.3616),
+    "石家庄": (38.0428, 114.5149),
+    "唐山": (39.6309, 118.1802),
+    "廊坊": (39.5380, 116.6838),
+    "保定": (38.8738, 115.4646),
+    "承德": (40.9515, 117.9634),
+    "张家口": (40.7675, 114.8863),
+    "沧州": (38.3044, 116.8388),
+    "邯郸": (36.6256, 114.5391),
+    "上海": (31.2304, 121.4737),
+    "广州": (23.1291, 113.2644),
+    "深圳": (22.5431, 114.0579),
+    "杭州": (30.2741, 120.1551),
+    "南京": (32.0603, 118.7969),
+    "成都": (30.5728, 104.0668),
+    "重庆": (29.5630, 106.5516),
+    "武汉": (30.5928, 114.3055),
+    "西安": (34.3416, 108.9398),
+    "沈阳": (41.8057, 123.4315),
+    "大连": (38.9140, 121.6147),
+    "长春": (43.8171, 125.3235),
+    "哈尔滨": (45.8038, 126.5349),
+    "济南": (36.6512, 117.1201),
+    "青岛": (36.0671, 120.3826),
+    "郑州": (34.7466, 113.6254),
+    "长沙": (28.2282, 112.9388),
+    "三亚": (18.2528, 109.5120),
+}
+
+_WMO_CN = {
+    0: "晴", 1: "大部晴朗", 2: "多云", 3: "阴",
+    45: "有雾", 48: "雾凇",
+    51: "毛毛雨", 53: "小雨", 55: "细雨",
+    56: "冻毛毛雨", 57: "冻雨",
+    61: "小雨", 63: "中雨", 65: "大雨",
+    66: "小冻雨", 67: "大冻雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "阵雪",
+    80: "阵雨", 81: "中阵雨", 82: "强阵雨",
+    85: "小阵雪", 86: "大阵雪",
+    95: "雷阵雨", 96: "雷雨夹冰雹", 99: "强雷雨夹冰雹",
+}
+
+
+def _fmt_temp_cn(val: float) -> str:
+    n = int(round(val))
+    return f"零下 {abs(n)} 度" if n < 0 else f"{n} 度"
+
+
+def _wind_level_cn(kmh: float) -> int:
+    thresholds = [1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118]
+    for lvl, thr in enumerate(thresholds):
+        if kmh < thr:
+            return lvl
+    return 12
+
+
+def _wind_dir_cn(deg: float) -> str:
+    dirs = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
+    idx = int(((deg % 360) + 22.5) // 45) % 8
+    return dirs[idx] + "风"
+
+
+async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -> Optional[str]:
+    """
+    Intercepts live weather questions ('天气如何', '今天冷不冷', '北京明天天气', '明天要带伞吗')
+    and fetches free real-time forecast from Open-Meteo (zero API key required!).
+    """
+    t = str(text or "").strip()
+    if not t:
+        return None
+    if not any(
+        k in t
+        for k in (
+            "天气", "气温", "温度", "下雨", "下雪", "带伞", "冷不冷", "热不热",
+            "刮风", "风大不大", "空气质量", "穿什么", "多少度",
+        )
+    ):
+        return None
+
+    # Determine target day offset (0=today, 1=tomorrow, 2=day after tomorrow)
+    day_idx = 0
+    day_label = "今天"
+    if "后天" in t:
+        day_idx = 2
+        day_label = "后天"
+    elif "明天" in t or "明儿" in t:
+        day_idx = 1
+        day_label = "明天"
+
+    # Extract city name (fast lookup in _CITY_COORDS first, else regex + Open-Meteo geocoding)
+    city = default_city
+    coords: Optional[Tuple[float, float]] = None
+    for cname, cpos in _CITY_COORDS.items():
+        if cname in t:
+            city = cname
+            coords = cpos
+            break
+
+    if coords is None:
+        m_city = re.search(
+            r"(?:帮我|请|查一下|查询|看看|问一下)?\s*([\u4e00-\u9fff]{2,5}?)(?:市|区|县)?(?:今天|明天|后天|现在|这几天|的)?(?:天气|气温|温度|下雨|下雪|冷不冷|多少度)",
+            t,
+        )
+        cand = m_city.group(1) if m_city else ""
+        skip_words = ("今天", "明天", "后天", "现在", "当前", "目前", "最近", "外面", "室外", "当地", "本地", "这里", "咱们", "咱这", "这边", "明天会", "今天会", "请问", "一下", "查查", "看看", "帮我")
+        if cand and cand not in skip_words and not any(sw in cand for sw in ("今天", "明天", "后天", "现在", "一下", "帮我", "请问", "怎么样", "如何")):
+            try:
+                client = _get_http_client()
+                gr = await client.get(
+                    "https://geocoding-api.open-meteo.com/v1/search",
+                    params={"name": cand, "count": 1, "language": "zh", "format": "json"},
+                )
+                if gr.status_code == 200:
+                    results = gr.json().get("results") or []
+                    if results:
+                        city = results[0].get("name") or cand
+                        coords = (float(results[0]["latitude"]), float(results[0]["longitude"]))
+            except Exception as e:
+                print(f"[weather] geocode failed for {cand}: {e}", flush=True)
+
+    if coords is None:
+        city = default_city
+        coords = _CITY_COORDS.get(default_city, (39.9354, 119.6005))
+
+    lat, lon = coords
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,relative_humidity_2m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max",
+        "timezone": "Asia/Shanghai",
+        "forecast_days": 3,
+    }
+    data = None
+    for attempt in range(2):
+        try:
+            client = _get_http_client()
+            r = await client.get(url, params=params)
+            if r.status_code == 200:
+                data = r.json()
+                break
+        except Exception as e:
+            print(f"[weather] fetch attempt {attempt + 1} failed: {e}", flush=True)
+            await _reset_http_client()
+            if attempt == 0:
+                await asyncio.sleep(0.25)
+
+    if not data or "daily" not in data:
+        return f"暂时连不上天气服务，稍后再问我查一下{city}天气吧。"
+
+    daily = data["daily"]
+    codes = daily.get("weather_code") or []
+    tmaxs = daily.get("temperature_2m_max") or []
+    tmins = daily.get("temperature_2m_min") or []
+    pprobs = daily.get("precipitation_probability_max") or []
+    wmaxs = daily.get("wind_speed_10m_max") or []
+
+    idx = min(day_idx, max(0, len(codes) - 1))
+    desc = _WMO_CN.get(int(codes[idx]), "多云") if codes else "多云"
+    tmax_s = _fmt_temp_cn(tmaxs[idx]) if idx < len(tmaxs) else ""
+    tmin_s = _fmt_temp_cn(tmins[idx]) if idx < len(tmins) else ""
+    pprob = int(pprobs[idx]) if idx < len(pprobs) and pprobs[idx] is not None else 0
+
+    if day_idx == 0 and "current" in data:
+        cur = data["current"]
+        cur_t = _fmt_temp_cn(cur.get("temperature_2m", 0.0))
+        cur_desc = _WMO_CN.get(int(cur.get("weather_code", 0)), desc)
+        wdir = _wind_dir_cn(float(cur.get("wind_direction_10m", 0.0)))
+        wlvl = _wind_level_cn(float(cur.get("wind_speed_10m", 0.0)))
+        parts = [
+            f"{city}今天{cur_desc}，现在 {cur_t}，最高 {tmax_s}，最低 {tmin_s}，{wdir} {wlvl} 级"
+        ]
+        if pprob >= 40:
+            parts.append(f"降水概率百分之{pprob}，出门记得带伞")
+        elif tmaxs and tmaxs[0] <= 5:
+            parts.append("天气较冷，出门注意添衣保暖")
+        elif tmaxs and tmaxs[0] >= 30:
+            parts.append("气温较高，注意防晒补水")
+        return "，".join(parts) + "。"
+
+    wlvl = _wind_level_cn(float(wmaxs[idx])) if idx < len(wmaxs) else 2
+    parts = [f"{city}{day_label}{desc}，最高 {tmax_s}，最低 {tmin_s}，风力约 {wlvl} 级"]
+    if pprob >= 40:
+        parts.append(f"降水概率百分之{pprob}，建议带伞")
+    elif tmins and tmins[idx] <= 0:
+        parts.append("早晚气温偏低，注意保暖")
+    return "，".join(parts) + "。"

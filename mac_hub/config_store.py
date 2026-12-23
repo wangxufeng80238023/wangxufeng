@@ -145,7 +145,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "engine": "edge_tts" if sys.platform != "darwin" else "macos_say",  # macos_say | edge_tts
         "voice": "Tingting",
         "rate": 205,
-        "edge_voice": "zh-CN-YunxiNeural",
+        "edge_voice": "zh-CN-liaoning-XiaobeiNeural",
     },
     "phonebook": {
         "contacts": [],
