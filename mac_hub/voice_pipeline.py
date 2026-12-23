@@ -34,10 +34,25 @@ def _get_http_client() -> httpx.AsyncClient:
     global _SHARED_HTTP_CLIENT
     if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(25.0, connect=8.0),
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            timeout=httpx.Timeout(28.0, connect=12.0),
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=4,
+                keepalive_expiry=3.0,
+            ),
         )
     return _SHARED_HTTP_CLIENT
+
+
+async def _reset_http_client() -> None:
+    global _SHARED_HTTP_CLIENT
+    old = _SHARED_HTTP_CLIENT
+    _SHARED_HTTP_CLIENT = None
+    if old is not None and not old.is_closed:
+        try:
+            await old.aclose()
+        except Exception:
+            pass
 
 
 def _render_edge_tts_to_file(text: str, voice: str, out_mp3: str) -> bool:
@@ -509,30 +524,45 @@ async def transcribe_wav(wav_bytes: bytes, cfg: Dict) -> Tuple[str, Optional[str
     if mode == "whisper_api" or (mode == "auto" and whisper_key and whisper_url):
         if not whisper_key:
             return "", "请先在控制台填写语音识别（ASR）API Key（如硅基流动免费 Key）"
-        try:
-            url = whisper_url if whisper_url.endswith("/audio/transcriptions") else f"{whisper_url}/audio/transcriptions"
-            form_data = {"model": whisper_model}
-            if "whisper" in whisper_model.lower():
-                form_data["language"] = "zh"
-            client = _get_http_client()
-            r = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {whisper_key}", "accept": "application/json"},
-                data=form_data,
-                files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-            )
-            if r.status_code == 200:
-                txt = (r.json().get("text") or "").strip()
-                # Strip SenseVoice emotion/language tags if any appear (e.g. <|zh|><|NEUTRAL|>)
-                txt = re.sub(r"<\|[^|]+\|>", "", txt).strip()
-                if txt:
-                    return txt, None
-                return "", "未识别到清晰语音，请再说一次"
-            if mode == "whisper_api" or sys.platform != "darwin":
-                return "", f"云端语音识别错误 {r.status_code}: {r.text[:80]}"
-        except Exception as e:
-            if mode == "whisper_api" or sys.platform != "darwin":
-                return "", f"云端语音识别异常: {e}"
+        url = whisper_url if whisper_url.endswith("/audio/transcriptions") else f"{whisper_url}/audio/transcriptions"
+        form_data = {"model": whisper_model}
+        if "whisper" in whisper_model.lower():
+            form_data["language"] = "zh"
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                client = _get_http_client()
+                r = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {whisper_key}", "accept": "application/json"},
+                    data=form_data,
+                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                )
+                if r.status_code == 200:
+                    txt = (r.json().get("text") or "").strip()
+                    # Strip SenseVoice emotion/language tags if any appear (e.g. <|zh|><|NEUTRAL|>)
+                    txt = re.sub(r"<\|[^|]+\|>", "", txt).strip()
+                    if txt:
+                        return txt, None
+                    # Empty transcript on silence/noise -> return quietly without speaking error!
+                    return "", None
+                if r.status_code >= 500 and attempt < 2:
+                    await _reset_http_client()
+                    await asyncio.sleep(0.3)
+                    continue
+                print(f"[asr] HTTP {r.status_code}: {r.text[:200]}", flush=True)
+                if mode == "whisper_api" or sys.platform != "darwin":
+                    return "", f"语音识别服务返回 {r.status_code}，请稍后再试。"
+                break
+            except Exception as e:
+                last_exc = e
+                print(f"[asr] attempt {attempt + 1} failed: {repr(e)}", flush=True)
+                await _reset_http_client()
+                if attempt < 2:
+                    await asyncio.sleep(0.3)
+                    continue
+        if last_exc is not None and (mode == "whisper_api" or sys.platform != "darwin"):
+            return "", "网络波动，刚才没连上识别服务，请再喊我一次。"
 
     # 2. Gemini native audio transcription when user configured a Gemini API key
     if (
@@ -648,20 +678,29 @@ async def call_user_llm(
             messages = [{"role": "system", "content": sys_prompt}]
             messages.extend(history[-6:])
             messages.append({"role": "user", "content": user_text})
-            client = _get_http_client()
-            r = await client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0.4,
-                    "max_tokens": 400,
-                },
-            )
+            r = None
+            for attempt in range(2):
+                try:
+                    client = _get_http_client()
+                    r = await client.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": model,
+                            "messages": messages,
+                            "temperature": 0.4,
+                            "max_tokens": 400,
+                        },
+                    )
+                    break
+                except Exception:
+                    await _reset_http_client()
+                    if attempt == 1:
+                        raise
+                    await asyncio.sleep(0.25)
             r.raise_for_status()
             data = r.json()
             reply = data["choices"][0]["message"]["content"].strip()
