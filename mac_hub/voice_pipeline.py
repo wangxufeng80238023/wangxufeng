@@ -812,7 +812,7 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
     Returns dict {title, start_epoch, duration_min, alarm_song, song_label, remind_before_min} or None.
     """
     t = str(text or "").strip()
-    if not any(k in t for k in ("会议", "开会", "日程", "提醒", "闹钟", "叫我", "预约", "行程", "安排")):
+    if not any(k in t for k in ("会议", "开会", "日程", "提醒", "闹钟", "叫我", "喊我", "预约", "行程", "安排", "定时", "倒计时")):
         return None
     # Do not confuse schedule queries or deletions with adding
     if any(k in t for k in ("有什么日程", "有什么会议", "有哪些", "啥日程", "啥安排", "下一个日程", "查日程", "看日程", "取消", "删除", "清空")):
@@ -822,30 +822,55 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
     song_id, song_label = _pick_alarm_song(t)
 
     remind_before = 0
-    m_lead = re.search(r"提前\s*([0-9一二两三四五六七八九十]+)\s*分钟", t)
+    m_lead = re.search(r"提前\s*([0-9一二两三四五六七八九十]+)\s*分钟?", t)
     if m_lead:
         val = _parse_cn_int(m_lead.group(1))
         if val is not None:
             remind_before = max(0, min(60, val))
 
     # Strip trailing song/lead directives from title extraction copy
-    t_core = re.sub(r"[，,。]?\s*(提前\s*[0-9一二两三四五六七八九十]+\s*分钟提醒?|用.*?(铃声|歌曲|音乐|提醒))", "", t)
+    t_core = re.sub(r"[，,。]?\s*(提前\s*[0-9一二两三四五六七八九十]+\s*分钟?提醒?|用.*?(铃声|歌曲|音乐|提醒))", "", t)
 
-    # Pattern 1: relative minutes / hours ('5分钟后', '过5分钟', '半小时后', '1小时后', '一个半小时后')
-    m_half = re.search(r"(?:过\s*)?(半个?小时|一个半小时|一刻钟)\s*(?:以?后)?", t_core)
-    if m_half and ("后" not in m_half.group(0) and "过" not in m_half.group(0)):
+    # Pattern 1: relative seconds / minutes / hours
+    # Supports: '1分钟之后', '一分钟以后', '5分钟后', '过2分钟', '再过十分钟', '等3分钟',
+    #           '30秒后', '半小时之后', '一个半小时后', '1小时30分钟后', '一刻钟之后'
+    _REL_PREFIX = r"(?:再?过|等|隔)\s*(?:个\s*)?"
+    _REL_SUFFIX = r"\s*(?:之后|以后|过后|后)"
+
+    m_hm_rel = re.search(
+        rf"(?:{_REL_PREFIX})?([0-9一二两三四五六七八九十]{{1,2}})\s*个?小时(?:零|又)?\s*([0-9一二两三四五六七八九十]{{1,3}})\s*分钟?(?:{_REL_SUFFIX})?",
+        t_core,
+    )
+    if m_hm_rel and not any(k in m_hm_rel.group(0) for k in ("后", "过", "等", "隔")):
+        m_hm_rel = None
+
+    m_half = re.search(rf"(?:{_REL_PREFIX})?(半个?小时|一个半小时|一刻钟)(?:{_REL_SUFFIX})?", t_core)
+    if m_half and not any(k in m_half.group(0) for k in ("后", "过", "等", "隔")):
         m_half = None
-    m_hr = re.search(r"(?:过\s*)?([0-9一二两三四五六七八九十]+)\s*个?小时\s*(?:以?后)?", t_core)
-    if m_hr and ("后" not in m_hr.group(0) and "过" not in m_hr.group(0)):
+
+    m_hr = re.search(rf"(?:{_REL_PREFIX})?([0-9一二两三四五六七八九十]{{1,2}})\s*个?小时(?:{_REL_SUFFIX})?", t_core)
+    if m_hr and not any(k in m_hr.group(0) for k in ("后", "过", "等", "隔")):
         m_hr = None
-    m_min = re.search(r"(?:过\s*)?([0-9一二两三四五六七八九十]{1,3})\s*分钟\s*(?:以?后)?", t_core)
-    if m_min and ("后" not in m_min.group(0) and "过" not in m_min.group(0)):
+
+    m_min = re.search(rf"(?:{_REL_PREFIX})?([0-9一二两三四五六七八九十]{{1,3}})\s*分钟?(?:{_REL_SUFFIX})?", t_core)
+    if m_min and not any(k in m_min.group(0) for k in ("后", "过", "等", "隔")):
         m_min = None
+
+    m_sec = re.search(rf"(?:{_REL_PREFIX})?([0-9一二两三四五六七八九十]{{1,3}})\s*秒钟?(?:{_REL_SUFFIX})?", t_core)
+    if m_sec and not any(k in m_sec.group(0) for k in ("后", "过", "等", "隔")):
+        m_sec = None
 
     start_epoch: Optional[int] = None
     title = ""
 
-    if m_half:
+    if m_hm_rel:
+        hrs = _parse_cn_int(m_hm_rel.group(1)) or 0
+        mins = _parse_cn_int(m_hm_rel.group(2)) or 0
+        total_sec = hrs * 3600 + mins * 60
+        if total_sec > 0:
+            start_epoch = int(time.time()) + total_sec
+            title = (t_core[:m_hm_rel.start()] + " " + t_core[m_hm_rel.end():]).strip()
+    elif m_half:
         g1 = m_half.group(1)
         mins = 90 if "一个半" in g1 else (15 if "一刻钟" in g1 else 30)
         start_epoch = int(time.time()) + mins * 60
@@ -860,6 +885,11 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
         if mins and mins > 0:
             start_epoch = int(time.time()) + mins * 60
             title = (t_core[:m_min.start()] + " " + t_core[m_min.end():]).strip()
+    elif m_sec:
+        secs = _parse_cn_int(m_sec.group(1))
+        if secs and secs >= 5:
+            start_epoch = int(time.time()) + secs
+            title = (t_core[:m_sec.start()] + " " + t_core[m_sec.end():]).strip()
     else:
         # Pattern 2: clock time with optional day ('今天/明天/后天/X月Y日')
         day_offset = 0
