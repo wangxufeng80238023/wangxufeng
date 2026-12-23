@@ -1086,10 +1086,156 @@ def _wind_dir_cn(deg: float) -> str:
     return dirs[idx] + "风"
 
 
+_MET_SYM_CN = [
+    ("thunder", "雷阵雨"),
+    ("heavysnow", "大雪"),
+    ("lightsnow", "小雪"),
+    ("snow", "中雪"),
+    ("sleet", "雨夹雪"),
+    ("heavyrain", "大雨"),
+    ("lightrain", "小雨"),
+    ("rain", "中雨"),
+    ("fog", "有雾"),
+    ("partlycloudy", "多云"),
+    ("cloudy", "阴"),
+    ("fair", "晴间多云"),
+    ("clearsky", "晴"),
+]
+
+
+def _met_symbol_to_cn(sym: str) -> str:
+    s = str(sym or "").lower()
+    for k, v in _MET_SYM_CN:
+        if k in s:
+            return v
+    return "多云"
+
+
+async def _fetch_weather_metno(lat: float, lon: float, day_idx: int, city: str, day_label: str) -> Optional[str]:
+    """Primary weather source: MET Norway (free, zero key, never IP-blocks Render with custom User-Agent)."""
+    url = f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4f}&lon={lon:.4f}"
+    headers = {"User-Agent": "EchoEarWorkCompanion/1.0 (https://github.com/wangxufeng80238023/wangxufeng)"}
+    try:
+        client = _get_http_client()
+        r = await client.get(url, headers=headers, timeout=8.0)
+        if r.status_code != 200:
+            print(f"[weather] met.no HTTP {r.status_code}", flush=True)
+            return None
+        ts = r.json().get("properties", {}).get("timeseries") or []
+        if not ts:
+            return None
+    except Exception as e:
+        print(f"[weather] met.no failed: {e}", flush=True)
+        return None
+
+    target_date = (datetime.now(CST) + timedelta(days=day_idx)).date()
+    day_temps: List[float] = []
+    day_winds_kmh: List[float] = []
+    day_syms: List[str] = []
+    day_precip = 0.0
+
+    for item in ts:
+        tstr = item.get("time", "")
+        try:
+            dt_utc = datetime.fromisoformat(tstr.replace("Z", "+00:00"))
+            dt_cst = dt_utc.astimezone(CST)
+        except Exception:
+            continue
+        if dt_cst.date() != target_date:
+            continue
+        det = item.get("data", {}).get("instant", {}).get("details", {})
+        if "air_temperature" in det:
+            day_temps.append(float(det["air_temperature"]))
+        if "wind_speed" in det:
+            day_winds_kmh.append(float(det["wind_speed"]) * 3.6)
+        n6 = item.get("data", {}).get("next_6_hours") or item.get("data", {}).get("next_1_hours") or {}
+        sym = n6.get("summary", {}).get("symbol_code")
+        if sym:
+            day_syms.append(sym)
+        amt = n6.get("details", {}).get("precipitation_amount")
+        if amt is not None:
+            day_precip = max(day_precip, float(amt))
+
+    if not day_temps:
+        return None
+    tmax = max(day_temps)
+    tmin = min(day_temps)
+    tmax_s = _fmt_temp_cn(tmax)
+    tmin_s = _fmt_temp_cn(tmin)
+    desc = _met_symbol_to_cn(day_syms[len(day_syms) // 2] if day_syms else "")
+
+    if day_idx == 0:
+        first_det = ts[0].get("data", {}).get("instant", {}).get("details", {})
+        cur_t = _fmt_temp_cn(float(first_det.get("air_temperature", day_temps[0])))
+        first_sym = (
+            ts[0].get("data", {}).get("next_1_hours", {}).get("summary", {}).get("symbol_code")
+            or ts[0].get("data", {}).get("next_6_hours", {}).get("summary", {}).get("symbol_code")
+            or ""
+        )
+        cur_desc = _met_symbol_to_cn(first_sym) if first_sym else desc
+        wdir = _wind_dir_cn(float(first_det.get("wind_from_direction", 0.0)))
+        wlvl = _wind_level_cn(float(first_det.get("wind_speed", 0.0)) * 3.6)
+        parts = [f"{city}今天{cur_desc}，现在 {cur_t}，最高 {tmax_s}，最低 {tmin_s}，{wdir} {wlvl} 级"]
+        if day_precip >= 0.5:
+            parts.append("今天有降水，出门记得带伞")
+        elif tmax <= 5:
+            parts.append("天气较冷，出门注意添衣保暖")
+        elif tmax >= 30:
+            parts.append("气温较高，注意防晒补水")
+        return "，".join(parts) + "。"
+
+    wlvl = _wind_level_cn(max(day_winds_kmh)) if day_winds_kmh else 2
+    parts = [f"{city}{day_label}{desc}，最高 {tmax_s}，最低 {tmin_s}，风力约 {wlvl} 级"]
+    if day_precip >= 0.5:
+        parts.append("可能有降水，建议带伞")
+    elif tmin <= 0:
+        parts.append("早晚气温偏低，注意保暖")
+    return "，".join(parts) + "。"
+
+
+async def _fetch_weather_wttr(lat: float, lon: float, day_idx: int, city: str, day_label: str) -> Optional[str]:
+    """Secondary fallback: wttr.in JSON API."""
+    url = f"https://wttr.in/{lat:.4f},{lon:.4f}?format=j1&lang=zh"
+    try:
+        client = _get_http_client()
+        r = await client.get(url, headers={"User-Agent": "curl/8.0"}, timeout=7.0)
+        if r.status_code != 200:
+            print(f"[weather] wttr HTTP {r.status_code}", flush=True)
+            return None
+        d = r.json()
+        days = d.get("weather") or []
+        if not days:
+            return None
+        idx = min(day_idx, len(days) - 1)
+        wday = days[idx]
+        tmax = float(wday.get("maxtempC", 0))
+        tmin = float(wday.get("mintempC", 0))
+        tmax_s = _fmt_temp_cn(tmax)
+        tmin_s = _fmt_temp_cn(tmin)
+        if day_idx == 0 and d.get("current_condition"):
+            cc = d["current_condition"][0]
+            cur_t = _fmt_temp_cn(float(cc.get("temp_C", tmax)))
+            desc_raw = (cc.get("lang_zh") or [{}])[0].get("value") or (cc.get("weatherDesc") or [{}])[0].get("value") or "多云"
+            desc_map = {"Sunny": "晴", "Clear": "晴", "Partly cloudy": "多云", "Cloudy": "阴", "Overcast": "阴"}
+            desc = desc_map.get(desc_raw, desc_raw)
+            wlvl = _wind_level_cn(float(cc.get("windspeedKmph", 10)))
+            parts = [f"{city}今天{desc}，现在 {cur_t}，最高 {tmax_s}，最低 {tmin_s}，风力 {wlvl} 级"]
+            if tmax <= 5:
+                parts.append("天气较冷，出门注意保暖")
+            return "，".join(parts) + "。"
+        parts = [f"{city}{day_label}最高 {tmax_s}，最低 {tmin_s}"]
+        if tmin <= 0:
+            parts.append("早晚偏冷，注意保暖")
+        return "，".join(parts) + "。"
+    except Exception as e:
+        print(f"[weather] wttr failed: {e}", flush=True)
+        return None
+
+
 async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -> Optional[str]:
     """
     Intercepts live weather questions ('天气如何', '今天冷不冷', '北京明天天气', '明天要带伞吗')
-    and fetches free real-time forecast from Open-Meteo (zero API key required!).
+    with 3-tier free forecast failover (MET Norway -> Open-Meteo -> wttr.in -> Web Search fallback).
     """
     t = str(text or "").strip()
     if not t:
@@ -1135,6 +1281,7 @@ async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -
                 gr = await client.get(
                     "https://geocoding-api.open-meteo.com/v1/search",
                     params={"name": cand, "count": 1, "language": "zh", "format": "json"},
+                    timeout=5.0,
                 )
                 if gr.status_code == 200:
                     results = gr.json().get("results") or []
@@ -1149,6 +1296,13 @@ async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -
         coords = _CITY_COORDS.get(default_city, (39.9354, 119.6005))
 
     lat, lon = coords
+
+    # Tier 1: MET Norway (reliable from cloud datacenters with custom User-Agent)
+    met_ans = await _fetch_weather_metno(lat, lon, day_idx, city, day_label)
+    if met_ans:
+        return met_ans
+
+    # Tier 2: Open-Meteo
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -1159,59 +1313,62 @@ async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -
         "forecast_days": 3,
     }
     data = None
-    for attempt in range(2):
-        try:
-            client = _get_http_client()
-            r = await client.get(url, params=params)
-            if r.status_code == 200:
-                data = r.json()
-                break
-        except Exception as e:
-            print(f"[weather] fetch attempt {attempt + 1} failed: {e}", flush=True)
-            await _reset_http_client()
-            if attempt == 0:
-                await asyncio.sleep(0.25)
+    try:
+        client = _get_http_client()
+        r = await client.get(url, params=params, timeout=6.0)
+        if r.status_code == 200:
+            data = r.json()
+        else:
+            print(f"[weather] open-meteo HTTP {r.status_code}", flush=True)
+    except Exception as e:
+        print(f"[weather] open-meteo failed: {e}", flush=True)
 
-    if not data or "daily" not in data:
-        return f"暂时连不上天气服务，稍后再问我查一下{city}天气吧。"
+    if data and "daily" in data:
+        daily = data["daily"]
+        codes = daily.get("weather_code") or []
+        tmaxs = daily.get("temperature_2m_max") or []
+        tmins = daily.get("temperature_2m_min") or []
+        pprobs = daily.get("precipitation_probability_max") or []
+        wmaxs = daily.get("wind_speed_10m_max") or []
 
-    daily = data["daily"]
-    codes = daily.get("weather_code") or []
-    tmaxs = daily.get("temperature_2m_max") or []
-    tmins = daily.get("temperature_2m_min") or []
-    pprobs = daily.get("precipitation_probability_max") or []
-    wmaxs = daily.get("wind_speed_10m_max") or []
+        idx = min(day_idx, max(0, len(codes) - 1))
+        desc = _WMO_CN.get(int(codes[idx]), "多云") if codes else "多云"
+        tmax_s = _fmt_temp_cn(tmaxs[idx]) if idx < len(tmaxs) else ""
+        tmin_s = _fmt_temp_cn(tmins[idx]) if idx < len(tmins) else ""
+        pprob = int(pprobs[idx]) if idx < len(pprobs) and pprobs[idx] is not None else 0
 
-    idx = min(day_idx, max(0, len(codes) - 1))
-    desc = _WMO_CN.get(int(codes[idx]), "多云") if codes else "多云"
-    tmax_s = _fmt_temp_cn(tmaxs[idx]) if idx < len(tmaxs) else ""
-    tmin_s = _fmt_temp_cn(tmins[idx]) if idx < len(tmins) else ""
-    pprob = int(pprobs[idx]) if idx < len(pprobs) and pprobs[idx] is not None else 0
+        if day_idx == 0 and "current" in data:
+            cur = data["current"]
+            cur_t = _fmt_temp_cn(cur.get("temperature_2m", 0.0))
+            cur_desc = _WMO_CN.get(int(cur.get("weather_code", 0)), desc)
+            wdir = _wind_dir_cn(float(cur.get("wind_direction_10m", 0.0)))
+            wlvl = _wind_level_cn(float(cur.get("wind_speed_10m", 0.0)))
+            parts = [
+                f"{city}今天{cur_desc}，现在 {cur_t}，最高 {tmax_s}，最低 {tmin_s}，{wdir} {wlvl} 级"
+            ]
+            if pprob >= 40:
+                parts.append(f"降水概率百分之{pprob}，出门记得带伞")
+            elif tmaxs and tmaxs[0] <= 5:
+                parts.append("天气较冷，出门注意添衣保暖")
+            elif tmaxs and tmaxs[0] >= 30:
+                parts.append("气温较高，注意防晒补水")
+            return "，".join(parts) + "。"
 
-    if day_idx == 0 and "current" in data:
-        cur = data["current"]
-        cur_t = _fmt_temp_cn(cur.get("temperature_2m", 0.0))
-        cur_desc = _WMO_CN.get(int(cur.get("weather_code", 0)), desc)
-        wdir = _wind_dir_cn(float(cur.get("wind_direction_10m", 0.0)))
-        wlvl = _wind_level_cn(float(cur.get("wind_speed_10m", 0.0)))
-        parts = [
-            f"{city}今天{cur_desc}，现在 {cur_t}，最高 {tmax_s}，最低 {tmin_s}，{wdir} {wlvl} 级"
-        ]
+        wlvl = _wind_level_cn(float(wmaxs[idx])) if idx < len(wmaxs) else 2
+        parts = [f"{city}{day_label}{desc}，最高 {tmax_s}，最低 {tmin_s}，风力约 {wlvl} 级"]
         if pprob >= 40:
-            parts.append(f"降水概率百分之{pprob}，出门记得带伞")
-        elif tmaxs and tmaxs[0] <= 5:
-            parts.append("天气较冷，出门注意添衣保暖")
-        elif tmaxs and tmaxs[0] >= 30:
-            parts.append("气温较高，注意防晒补水")
+            parts.append(f"降水概率百分之{pprob}，建议带伞")
+        elif tmins and tmins[idx] <= 0:
+            parts.append("早晚气温偏低，注意保暖")
         return "，".join(parts) + "。"
 
-    wlvl = _wind_level_cn(float(wmaxs[idx])) if idx < len(wmaxs) else 2
-    parts = [f"{city}{day_label}{desc}，最高 {tmax_s}，最低 {tmin_s}，风力约 {wlvl} 级"]
-    if pprob >= 40:
-        parts.append(f"降水概率百分之{pprob}，建议带伞")
-    elif tmins and tmins[idx] <= 0:
-        parts.append("早晚气温偏低，注意保暖")
-    return "，".join(parts) + "。"
+    # Tier 3: wttr.in fallback
+    wttr_ans = await _fetch_weather_wttr(lat, lon, day_idx, city, day_label)
+    if wttr_ans:
+        return wttr_ans
+
+    # Tier 4: Return None so server.py seamlessly falls through to Live Web Search + DeepSeek!
+    return None
 
 
 # =============================================================================

@@ -940,6 +940,12 @@ async def api_llm_test(request: Request):
     return JSONResponse({"ok": err is None, "reply": reply, "error": err})
 
 
+@app.get("/api/debug/weather")
+async def api_debug_weather(q: str = "今天天气如何"):
+    ans = await try_handle_weather_query(q)
+    return JSONResponse({"ok": bool(ans), "query": q, "reply": ans})
+
+
 @app.post("/api/tts/preview")
 async def api_tts_preview(request: Request):
     body = await request.json()
