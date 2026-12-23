@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import wave
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -1210,3 +1212,174 @@ async def try_handle_weather_query(text: str, default_city: str = "秦皇岛") -
     elif tmins and tmins[idx] <= 0:
         parts.append("早晚气温偏低，注意保暖")
     return "，".join(parts) + "。"
+
+
+# =============================================================================
+# Free Real-Time Web Search (Google News RSS + Bing Web RSS + optional Tavily)
+# =============================================================================
+
+_SEARCH_SKIP_KWS = (
+    "帮我写", "写一份", "写一段", "起草", "润色", "改写", "翻译成", "翻译一下",
+    "周报", "汇报材料", "会议纪要", "请示", "高情商回复", "回复话术",
+)
+
+_SEARCH_TRIGGER_KWS = (
+    "搜一下", "搜索", "联网", "网上查", "查一下", "查查", "帮我查", "最新", "最近",
+    "今天", "今日", "明天", "昨天", "现在", "目前", "今年", "明年", "近期", "实时",
+    "新闻", "头条", "热点", "动态", "公告", "政策", "通知", "发布", "放假", "调休",
+    "节假日", "限号", "限行", "油价", "金价", "黄金", "股价", "股市", "大盘", "上证",
+    "汇率", "美元", "欧元", "日元", "比特币", "行情", "价格", "多少钱", "涨了", "跌了",
+    "比分", "赛程", "比赛", "冠军", "票房", "上映", "电影", "高铁", "火车", "航班",
+    "营业时间", "几点开门", "地址", "官网", "怎么去", "是谁", "是什么", "怎么样",
+    "2025", "2026", "2027", "国家电网", "秦皇岛", "河北", "电价", "峰谷",
+)
+
+
+def needs_web_search(text: str) -> bool:
+    t = str(text or "").strip()
+    if not t or len(t) < 2:
+        return False
+    if any(k in t for k in ("搜一下", "搜索", "联网", "网上查")):
+        return True
+    if any(k in t for k in _SEARCH_SKIP_KWS):
+        return False
+    return any(k in t for k in _SEARCH_TRIGGER_KWS)
+
+
+def _clean_search_query(text: str) -> str:
+    q = re.sub(
+        r"^(请|麻烦|帮我|给我|请问|上网|联网|在线)?(搜一下|搜索一下|搜索|查一下|查一查|查查|查询|看看|问一下|告诉我)?",
+        "",
+        str(text or "").strip(),
+    ).strip(" ，。！？?!：:")
+    return q or str(text or "").strip()
+
+
+def _strip_html(s: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", str(s or ""))
+    txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">")
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+async def _fetch_gnews_rss(query: str, max_items: int = 5) -> List[str]:
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+    try:
+        client = _get_http_client()
+        r = await client.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; EchoEarWorkHub/1.0)"},
+            timeout=6.0,
+        )
+        if r.status_code != 200 or not r.text:
+            return []
+        root = ET.fromstring(r.text)
+        out: List[str] = []
+        for it in root.findall(".//item")[:max_items]:
+            title = _strip_html(it.findtext("title") or "")
+            pub = (it.findtext("pubDate") or "").strip()[:16]
+            if title:
+                out.append(f"[新闻 {pub}] {title}" if pub else f"[新闻] {title}")
+        return out
+    except Exception as e:
+        print(f"[web_search] gnews failed: {e}", flush=True)
+        return []
+
+
+async def _fetch_bing_rss(query: str, max_items: int = 4) -> List[str]:
+    url = f"https://www.bing.com/search?format=rss&mkt=zh-CN&setlang=zh-Hans&q={urllib.parse.quote(query)}"
+    try:
+        client = _get_http_client()
+        r = await client.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; EchoEarWorkHub/1.0)"},
+            timeout=6.0,
+        )
+        if r.status_code != 200 or not r.text:
+            return []
+        root = ET.fromstring(r.text)
+        out: List[str] = []
+        # Extract meaningful Chinese tokens from query to drop unrelated Bing spam
+        q_tokens = [tok for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", query)]
+        for it in root.findall(".//item")[: max_items + 4]:
+            title = _strip_html(it.findtext("title") or "")
+            desc = _strip_html(it.findtext("description") or "")
+            combined = f"{title} {desc}"
+            if q_tokens and not any(tok[:2] in combined for tok in q_tokens):
+                continue
+            snippet = f"{title}：{desc[:140]}" if desc else title
+            if snippet:
+                out.append(f"[网页] {snippet}")
+            if len(out) >= max_items:
+                break
+        return out
+    except Exception as e:
+        print(f"[web_search] bing failed: {e}", flush=True)
+        return []
+
+
+async def _fetch_tavily(query: str, api_key: str) -> List[str]:
+    try:
+        client = _get_http_client()
+        r = await client.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": api_key,
+                "query": query,
+                "search_depth": "basic",
+                "include_answer": True,
+                "max_results": 4,
+            },
+            timeout=7.0,
+        )
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        out: List[str] = []
+        if data.get("answer"):
+            out.append(f"[直达摘要] {str(data['answer'])[:260]}")
+        for item in (data.get("results") or [])[:4]:
+            t = str(item.get("title") or "").strip()
+            c = str(item.get("content") or "").strip()[:160]
+            if t or c:
+                out.append(f"[网页] {t}：{c}")
+        return out
+    except Exception as e:
+        print(f"[web_search] tavily failed: {e}", flush=True)
+        return []
+
+
+async def web_search_context(user_text: str, cfg: Dict) -> str:
+    """
+    Runs fast parallel real-time web search and returns a compact Chinese context block
+    for DeepSeek LLM to synthesize into a concise spoken answer.
+    """
+    llm_cfg = cfg.get("llm", {})
+    if llm_cfg.get("enable_web_search", True) is False:
+        return ""
+    if not needs_web_search(user_text):
+        return ""
+
+    query = _clean_search_query(user_text)
+    if not query:
+        return ""
+
+    tavily_key = (llm_cfg.get("tavily_api_key") or os.environ.get("TAVILY_API_KEY") or "").strip()
+    if tavily_key:
+        tav = await _fetch_tavily(query, tavily_key)
+        if tav:
+            return "\n".join(tav)
+
+    gnews_res, bing_res = await asyncio.gather(
+        _fetch_gnews_rss(query, max_items=5),
+        _fetch_bing_rss(query, max_items=4),
+        return_exceptions=True,
+    )
+    lines: List[str] = []
+    if isinstance(gnews_res, list):
+        lines.extend(gnews_res)
+    if isinstance(bing_res, list):
+        lines.extend(bing_res)
+
+    if not lines:
+        return ""
+    return "\n".join(lines[:7])

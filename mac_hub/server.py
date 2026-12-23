@@ -36,6 +36,7 @@ from voice_pipeline import (
     try_handle_voice_switch_command,
     try_handle_weather_query,
     try_parse_voice_meeting_command,
+    web_search_context,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -211,8 +212,11 @@ class HubState:
 
     def build_llm_context_summary(self) -> str:
         snap = self.build_device_snapshot()
+        now_dt = datetime.now(CST)
+        wk = "一二三四五六日"[now_dt.weekday()]
         lines = [
-            f"当前时间：{datetime.now(CST).strftime('%Y-%m-%d %H:%M')}",
+            f"当前北京时间：{now_dt.strftime('%Y年%m月%d日')} 星期{wk} {now_dt.strftime('%H:%M')}",
+            "默认所在城市：河北省秦皇岛市",
             f"工作电话本已录入：{snap['contact_count']} 位联系人",
         ]
         if snap["meetings"]:
@@ -616,8 +620,14 @@ async def voice_ws(ws: WebSocket):
                             if weather_reply is not None:
                                 reply = weather_reply
                             else:
-                                # Priority 4: User's own LLM API Key
+                                # Priority 4: User's own LLM API Key + Automatic Real-Time Web Search
                                 ctx = state.build_llm_context_summary()
+                                search_block = await web_search_context(user_text, cfg)
+                                if search_block:
+                                    ctx = (
+                                        f"{ctx}\n\n[实时联网搜索结果（请优先依据以下最新信息直接用1-3句自然口语回答，严禁说无法联网，不要读出网址）]\n"
+                                        f"{search_block}"
+                                    )
                                 reply, _ = await call_user_llm(user_text, state.chat_history, cfg, context_summary=ctx)
 
             state.chat_history.append({"role": "user", "content": user_text})
