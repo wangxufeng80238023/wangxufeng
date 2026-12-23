@@ -1251,7 +1251,12 @@ def _clean_search_query(text: str) -> str:
         r"^(请|麻烦|帮我|给我|请问|上网|联网|在线)?(搜一下|搜索一下|搜索|查一下|查一查|查查|查询|看看|问一下|告诉我)?",
         "",
         str(text or "").strip(),
-    ).strip(" ，。！？?!：:")
+    )
+    q = re.sub(r"(是多少|多少钱|什么价格|一克多少|怎么样|如何|有哪些|有什么|一下|啊|呢|吗|吧)", " ", q)
+    q = re.sub(r"今天[的]?", "今日 ", q)
+    q = re.sub(r"\s+", " ", q).strip(" ，。！？?!：:的")
+    if "金价" in q or "黄金" in q:
+        q = "今日金价 黄金价格 品牌金店"
     return q or str(text or "").strip()
 
 

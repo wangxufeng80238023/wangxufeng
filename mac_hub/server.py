@@ -422,6 +422,7 @@ async def voice_ws(ws: WebSocket):
     listening = False
     speaking = False
     closing = False
+    close_event = asyncio.Event()
     listen_mode = "auto"
     ignore_until = 0.0
     processing_task: Optional[asyncio.Task] = None
@@ -441,10 +442,7 @@ async def voice_ws(ws: WebSocket):
         listening = False
         speaking = False
         cancel_silence_watchdog()
-        try:
-            await ws.close()
-        except Exception:
-            pass
+        close_event.set()
 
     def arm_silence_watchdog(timeout_sec: float = 10.0):
         nonlocal silence_watchdog_task
@@ -506,19 +504,21 @@ async def voice_ws(ws: WebSocket):
                 )
             )
             frames = await asyncio.to_thread(synthesize_tts_opus_frames, reply_text, cfg.get("tts", {}))
-            # Pre-buffer burst first 14 frames (~840ms) so cross-region cloud jitter never starves ESP32 audio!
+            # Pre-buffer burst first 10 frames (~600ms) then pace near 60ms real-time so buffer stays lean
+            # and never gets truncated when tts stop / close fires!
             for idx, frame in enumerate(frames):
                 await ws.send_bytes(frame)
-                if idx < 14:
-                    await asyncio.sleep(0.004)
+                if idx < 10:
+                    await asyncio.sleep(0.008)
                 else:
-                    await asyncio.sleep(0.044)
-            # Wait briefly for buffered frames to finish playing cleanly on ESP32 before tts stop
-            await asyncio.sleep(0.40)
+                    await asyncio.sleep(0.056)
+            # Wait for the ~600ms pre-buffer on ESP32 to finish playing cleanly before tts stop / close
+            drain_wait = 0.90 if len(frames) >= 10 else max(0.35, len(frames) * 0.065)
+            await asyncio.sleep(drain_wait)
             await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
             if close_after:
-                # Strict wake-only rule: after answering, return immediately to Idle standby!
-                await asyncio.sleep(0.45)
+                # Strict wake-only rule: immediately exit voice_ws so Uvicorn closes TCP cleanly -> ESP32 enters Idle in <300ms!
+                await asyncio.sleep(0.15)
                 await _close_quietly()
         finally:
             vad.reset()
@@ -642,12 +642,23 @@ async def voice_ws(ws: WebSocket):
             await _close_quietly()
 
     try:
-        while True:
-            msg = await ws.receive()
+        while not close_event.is_set():
+            recv_task = asyncio.create_task(ws.receive())
+            close_task = asyncio.create_task(close_event.wait())
+            done, pending = await asyncio.wait(
+                {recv_task, close_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if close_task in done or close_event.is_set():
+                break
+            msg = recv_task.result()
             if msg["type"] == "websocket.disconnect":
                 break
             if closing:
-                continue
+                break
             if msg.get("bytes") is not None:
                 if listening and not speaking and time.monotonic() >= ignore_until:
                     vad.push(msg["bytes"])
@@ -744,6 +755,10 @@ async def voice_ws(ws: WebSocket):
         vad.close()
         if processing_task and not processing_task.done():
             processing_task.cancel()
+        try:
+            await ws.close(code=1000)
+        except Exception:
+            pass
 
 
 # =============================================================================
