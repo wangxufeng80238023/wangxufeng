@@ -476,10 +476,21 @@ async def voice_ws(ws: WebSocket):
                 state.config_store.update({"tts": {"engine": "edge_tts", "edge_voice": new_voice_id}})
                 state.notify_change()
             else:
-                # Priority 1: Bidirectional Phonebook Lookup (voice-only crisp readback!)
+                # Priority 1: Bidirectional Phonebook Lookup (voice readback + instant screen digits!)
                 phone_res = try_handle_phone_voice_query(user_text, state.config_store.get_contacts())
                 if phone_res is not None:
                     state.push_phone_lookup(phone_res)
+                    if phone_res.get("found") and phone_res.get("phone"):
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "phone_display",
+                                    "phone": phone_res.get("phone_fmt") or phone_res.get("phone"),
+                                    "session_id": session_id,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
                     reply = phone_res["reply"]
                     clip_override = phone_res.get("clipboard_text") or ""
                 else:

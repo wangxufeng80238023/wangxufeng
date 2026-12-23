@@ -464,7 +464,7 @@ def try_handle_phone_voice_query(
                 reply = f"{name}{note_part}暂未登记电话号码。"
             else:
                 note_part = f"（{note}）" if note else ""
-                reply = f"{name}{note_part}的电话是 {phone_spoken}，已显示在屏幕上并复制到剪贴板。"
+                reply = f"{name}{note_part}的电话是 {phone_spoken}，号码已显示在屏幕上。"
 
         return {
             "found": True,
@@ -481,9 +481,9 @@ def try_handle_phone_voice_query(
 
     # Not found in local phonebook
     if mode == "reverse":
-        reply = f"电话本里没有找到包含 {digits} 的记录，你可以在 Mac 控制台添加该联系人。"
+        reply = f"电话本里没有找到包含 {digits} 的记录，可以在网页控制台添加。"
     else:
-        reply = f"电话本里没有找到相关联系人，你可以在 Mac 控制台（localhost:8765）录入。"
+        reply = "电话本里没有找到相关联系人，可以在网页控制台录入。"
     return {
         "found": False,
         "mode": mode,
