@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -384,6 +385,24 @@ async def device_ack(request: Request):
 # 3. Xiaozhi Native Voice WebSocket (/ws/voice) — Phonebook + Calendar + LLM
 # =============================================================================
 
+def _is_meaningful_utterance(text: str) -> bool:
+    """Rejects empty/punctuation/1-char noise and SenseVoice non-Chinese noise hallucinations."""
+    t = str(text or "").strip()
+    if not t:
+        return False
+    # Reject Japanese kana hallucinations from room noise when there are no CJK ideographs
+    has_kana = bool(re.search(r"[\u3040-\u30ff]", t))
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", t))
+    if has_kana and not has_cjk:
+        return False
+    core = re.sub(r"[\s.,!?;:，。！？；：、·~`'\"()（）\[\]【】\-—_]+", "", t)
+    if len(core) < 2:
+        return False
+    if core in ("嗯嗯", "啊啊", "哦哦", "呃呃", "哈哈", "呵呵", "喂喂"):
+        return False
+    return True
+
+
 @app.websocket("/ws/voice")
 async def voice_ws(ws: WebSocket):
     if not _is_device_authed(ws.headers, ws.query_params):
@@ -397,13 +416,72 @@ async def voice_ws(ws: WebSocket):
     vad = OpusStreamVad(sample_rate, frame_duration)
     listening = False
     speaking = False
+    closing = False
     listen_mode = "auto"
     ignore_until = 0.0
     processing_task: Optional[asyncio.Task] = None
+    silence_watchdog_task: Optional[asyncio.Task] = None
 
-    async def send_tts_response(reply_text: str, clipboard_override: Optional[str] = None):
+    def cancel_silence_watchdog():
+        nonlocal silence_watchdog_task
+        if silence_watchdog_task and not silence_watchdog_task.done():
+            silence_watchdog_task.cancel()
+        silence_watchdog_task = None
+
+    async def _close_quietly():
+        nonlocal closing, listening, speaking
+        if closing:
+            return
+        closing = True
+        listening = False
+        speaking = False
+        cancel_silence_watchdog()
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+    def arm_silence_watchdog(timeout_sec: float = 10.0):
+        nonlocal silence_watchdog_task
+        cancel_silence_watchdog()
+
+        async def _watch():
+            try:
+                await asyncio.sleep(timeout_sec)
+                if not closing and listening and not speaking and not vad.in_speech:
+                    await _close_quietly()
+            except asyncio.CancelledError:
+                pass
+
+        silence_watchdog_task = asyncio.create_task(_watch())
+
+    async def push_schedule_sync():
+        try:
+            meetings = state.calendar_sync.get_merged_meetings()[:8]
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "schedule_sync",
+                        "meetings": meetings,
+                        "server_epoch": int(time.time()),
+                        "tz_offset_min": 480,
+                        "session_id": session_id,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        except Exception:
+            pass
+
+    async def send_tts_response(
+        reply_text: str,
+        clipboard_override: Optional[str] = None,
+        close_after: bool = False,
+    ):
         nonlocal speaking, ignore_until, listening
+        cancel_silence_watchdog()
         speaking = True
+        listening = False
         try:
             cfg = state.config_store.get()
             clip_txt = clipboard_override if clipboard_override is not None else reply_text
@@ -431,35 +509,45 @@ async def voice_ws(ws: WebSocket):
                 else:
                     await asyncio.sleep(0.044)
             # Wait briefly for buffered frames to finish playing cleanly on ESP32 before tts stop
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.40)
             await ws.send_text(json.dumps({"type": "tts", "state": "stop", "session_id": session_id}))
+            if close_after:
+                # Strict wake-only rule: after answering, return immediately to Idle standby!
+                await asyncio.sleep(0.45)
+                await _close_quietly()
         finally:
             vad.reset()
             speaking = False
             ignore_until = time.monotonic() + 0.45
-            # In auto/realtime mode Xiaozhi transitions Speaking -> Listening without re-sending 'listen start'
-            if listen_mode != "manual":
+            if not close_after and not closing and listen_mode != "manual":
                 listening = True
+                arm_silence_watchdog(10.0)
 
     async def handle_user_utterance(
         wav_bytes: Optional[bytes] = None, text_override: Optional[str] = None
     ):
         nonlocal speaking, ignore_until, listening
+        cancel_silence_watchdog()
         speaking = True
+        listening = False
         try:
             cfg = state.config_store.get()
             user_text = (text_override or "").strip()
 
             if not user_text:
-                if not wav_bytes or len(wav_bytes) < 1600:
-                    speaking = False
-                    vad.reset()
-                    if listen_mode != "manual":
-                        listening = True
+                if not wav_bytes or len(wav_bytes) < 3200:
+                    await _close_quietly()
                     return
                 user_text, asr_err = await transcribe_wav(wav_bytes, cfg)
                 if not user_text:
-                    await send_tts_response(asr_err or "没有听清，请再说一遍。")
+                    if asr_err:
+                        await send_tts_response(asr_err, close_after=True)
+                    else:
+                        # Never interrupt with unprompted "没听清" on room noise; return quietly to Idle
+                        await _close_quietly()
+                    return
+                if not _is_meaningful_utterance(user_text):
+                    await _close_quietly()
                     return
 
             await ws.send_text(
@@ -469,7 +557,7 @@ async def voice_ws(ws: WebSocket):
             clip_override: Optional[str] = None
 
             # Priority 0: Voice-on-the-fly TTS Voice Switching ('换个声音' / '换男声' / '换云健' / '换东北话')
-            cur_voice = cfg.get("tts", {}).get("edge_voice") or "zh-CN-XiaoxiaoNeural"
+            cur_voice = cfg.get("tts", {}).get("edge_voice") or "zh-CN-YunxiNeural"
             vs_res = try_handle_voice_switch_command(user_text, cur_voice, TTS_VOICES)
             if vs_res is not None:
                 new_voice_id, reply = vs_res
@@ -500,6 +588,7 @@ async def voice_ws(ws: WebSocket):
                     )
                     if sched_msg is not None:
                         state.notify_change()
+                        await push_schedule_sync()
                         reply = sched_msg
                     else:
                         # Priority 3: Rich Voice Schedule / Musical Alarm Add
@@ -513,12 +602,13 @@ async def voice_ws(ws: WebSocket):
                                 remind_before_min=parsed_m["remind_before_min"],
                             )
                             state.notify_change()
+                            await push_schedule_sync()
                             st_dt = datetime.fromtimestamp(item["start_epoch"], tz=CST)
                             now_dt = datetime.now(CST)
                             dd = st_dt.date().toordinal() - now_dt.date().toordinal()
                             day_s = "今天" if dd == 0 else ("明天" if dd == 1 else ("后天" if dd == 2 else st_dt.strftime("%m月%d日")))
                             lead_s = f"，提前{item['remind_before_min']}分钟" if item.get("remind_before_min") else "，准点"
-                            reply = f"好的，已录入{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
+                            reply = f"好的，已设好{day_s} {st_dt.strftime('%H:%M')} 的「{item['title']}」{lead_s}播放{parsed_m['song_label']}提醒你。"
                         else:
                             # Priority 4: User's own LLM API Key
                             ctx = state.build_llm_context_summary()
@@ -527,22 +617,21 @@ async def voice_ws(ws: WebSocket):
             state.chat_history.append({"role": "user", "content": user_text})
             state.chat_history.append({"role": "assistant", "content": reply})
             state.chat_history = state.chat_history[-20:]
-            await send_tts_response(reply, clipboard_override=clip_override)
+            await send_tts_response(reply, clipboard_override=clip_override, close_after=True)
         except asyncio.CancelledError:
             speaking = False
             raise
         except Exception as e:
-            speaking = False
-            ignore_until = time.monotonic() + 0.3
-            if listen_mode != "manual":
-                listening = True
             print(f"[voice_ws] handle_user_utterance error: {e}", flush=True)
+            await _close_quietly()
 
     try:
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 break
+            if closing:
+                continue
             if msg.get("bytes") is not None:
                 if listening and not speaking and time.monotonic() >= ignore_until:
                     vad.push(msg["bytes"])
@@ -598,8 +687,10 @@ async def voice_ws(ws: WebSocket):
                     if not speaking:
                         vad.reset()
                         listening = True
+                        arm_silence_watchdog(10.0)
                 elif st == "stop":
                     listening = False
+                    cancel_silence_watchdog()
                     wav_bytes = vad.pop_wav_and_reset()
                     if processing_task and not processing_task.done():
                         processing_task.cancel()
@@ -612,6 +703,7 @@ async def voice_ws(ws: WebSocket):
                     wake_txt = str(payload.get("text") or "").strip()
                     vad.reset()
                     listening = False
+                    cancel_silence_watchdog()
                     if processing_task and not processing_task.done():
                         processing_task.cancel()
                     if wake_txt and len(wake_txt) > 6:
@@ -619,16 +711,20 @@ async def voice_ws(ws: WebSocket):
                             handle_user_utterance(text_override=wake_txt)
                         )
                     else:
-                        processing_task = asyncio.create_task(send_tts_response("小冀在呢，请讲。"))
+                        processing_task = asyncio.create_task(
+                            send_tts_response("在呢，请讲。", close_after=False)
+                        )
             elif mtype == "abort":
                 listening = False
                 speaking = False
                 vad.reset()
+                cancel_silence_watchdog()
                 if processing_task and not processing_task.done():
                     processing_task.cancel()
     except WebSocketDisconnect:
         pass
     finally:
+        cancel_silence_watchdog()
         vad.close()
         if processing_task and not processing_task.done():
             processing_task.cancel()

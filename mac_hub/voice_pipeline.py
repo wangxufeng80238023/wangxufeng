@@ -373,8 +373,8 @@ class OpusStreamVad:
             self.silence_frames += 1
 
     def should_commit(self) -> bool:
-        # Commit ~0.72s (12 * 60ms) after user finishes speaking (>= 0.24s speech)
-        if self.in_speech and self.speech_frames >= 4 and self.silence_frames >= 12:
+        # Commit ~0.72s (12 * 60ms) after user finishes speaking (>= 0.30s real speech)
+        if self.in_speech and self.speech_frames >= 5 and self.silence_frames >= 12:
             return True
         # Hard safety cap (~10.8s single utterance) so long monologues still process
         if self.in_speech and len(self.raw_frames) >= 180:
@@ -738,10 +738,16 @@ def _parse_cn_int(s: str) -> Optional[int]:
         return None
     if s.isdigit():
         return int(s)
-    if s in _CN_NUM:
-        return _CN_NUM[s]
-    if "十" in s:
-        parts = s.split("十", 1)
+    # Handle leading '零'/'〇' like '零五' -> 5
+    s_stripped = s.lstrip("零〇")
+    if not s_stripped:
+        return 0
+    if s_stripped.isdigit():
+        return int(s_stripped)
+    if s_stripped in _CN_NUM:
+        return _CN_NUM[s_stripped]
+    if "十" in s_stripped:
+        parts = s_stripped.split("十", 1)
         tens = 1 if parts[0] == "" else _CN_NUM.get(parts[0], 0)
         ones = 0 if parts[1] == "" else _CN_NUM.get(parts[1], 0)
         return tens * 10 + ones
@@ -786,28 +792,35 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
     # Strip trailing song/lead directives from title extraction copy
     t_core = re.sub(r"[，,。]?\s*(提前\s*[0-9一二两三四五六七八九十]+\s*分钟提醒?|用.*?(铃声|歌曲|音乐|提醒))", "", t)
 
-    # Pattern 1: relative minutes / hours ('5分钟后', '半小时后', '1小时后', '一个半小时后')
-    m_half = re.search(r"(半个?小时|一个半小时)\s*后", t_core)
-    m_hr = re.search(r"([0-9一二两三四五六七八九十]+)\s*个?小时\s*后", t_core)
-    m_min = re.search(r"([0-9一二两三四五六七八九十]+)\s*分钟\s*后", t_core)
+    # Pattern 1: relative minutes / hours ('5分钟后', '过5分钟', '半小时后', '1小时后', '一个半小时后')
+    m_half = re.search(r"(?:过\s*)?(半个?小时|一个半小时|一刻钟)\s*(?:以?后)?", t_core)
+    if m_half and ("后" not in m_half.group(0) and "过" not in m_half.group(0)):
+        m_half = None
+    m_hr = re.search(r"(?:过\s*)?([0-9一二两三四五六七八九十]+)\s*个?小时\s*(?:以?后)?", t_core)
+    if m_hr and ("后" not in m_hr.group(0) and "过" not in m_hr.group(0)):
+        m_hr = None
+    m_min = re.search(r"(?:过\s*)?([0-9一二两三四五六七八九十]{1,3})\s*分钟\s*(?:以?后)?", t_core)
+    if m_min and ("后" not in m_min.group(0) and "过" not in m_min.group(0)):
+        m_min = None
 
     start_epoch: Optional[int] = None
     title = ""
 
     if m_half:
-        mins = 90 if "一个半" in m_half.group(1) else 30
+        g1 = m_half.group(1)
+        mins = 90 if "一个半" in g1 else (15 if "一刻钟" in g1 else 30)
         start_epoch = int(time.time()) + mins * 60
-        title = re.sub(r".*?(半个?小时|一个半小时)\s*后[的]?", "", t_core)
+        title = (t_core[:m_half.start()] + " " + t_core[m_half.end():]).strip()
     elif m_hr:
         hrs = _parse_cn_int(m_hr.group(1))
         if hrs and hrs > 0:
             start_epoch = int(time.time()) + hrs * 3600
-            title = re.sub(r".*?小时\s*后[的]?", "", t_core)
+            title = (t_core[:m_hr.start()] + " " + t_core[m_hr.end():]).strip()
     elif m_min:
         mins = _parse_cn_int(m_min.group(1))
         if mins and mins > 0:
             start_epoch = int(time.time()) + mins * 60
-            title = re.sub(r".*?分钟\s*后[的]?", "", t_core)
+            title = (t_core[:m_min.start()] + " " + t_core[m_min.end():]).strip()
     else:
         # Pattern 2: clock time with optional day ('今天/明天/后天/X月Y日')
         day_offset = 0
@@ -829,7 +842,7 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
                     explicit_date = None
 
         m_hm = re.search(
-            r"(上午|早上|清晨|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*([0-9一二两三四五六七八九十]{1,2})\s*(?:点|:|：)\s*(半|一刻|三刻|[0-9一二两三四五六七八九十]{1,2})?\s*分?",
+            r"(上午|早上|清晨|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*([0-9一二两三四五六七八九十]{1,3})\s*(?:点|:|：)\s*(半|一刻|三刻|[0-9零〇一二两三四五六七八九十]{1,3})?\s*分?",
             t_core,
         )
         if m_hm:
@@ -854,16 +867,27 @@ def try_parse_voice_meeting_command(text: str) -> Optional[Dict]:
                 base_dt = explicit_date if explicit_date else (now + timedelta(days=day_offset))
                 target = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 st = int(target.timestamp())
-                if not explicit_date and day_offset == 0 and st <= int(time.time()) - 30:
-                    st += 86400
+                # If no explicit am/pm and today's AM time already passed, prefer today's PM before tomorrow!
+                if not explicit_date and day_offset == 0 and st <= int(time.time()) - 15:
+                    if not ampm and 1 <= hh <= 11 and (hh + 12) <= 23:
+                        pm_st = int(base_dt.replace(hour=hh + 12, minute=mm, second=0, microsecond=0).timestamp())
+                        st = pm_st if pm_st > int(time.time()) - 15 else (st + 86400)
+                    else:
+                        st += 86400
                 start_epoch = st
-                title = t_core[m_hm.end():]
+                after_txt = t_core[m_hm.end():].strip(" ，。！？：:")
+                before_txt = t_core[:m_hm.start()].strip(" ，。！？：:")
+                title = after_txt if len(after_txt) >= 2 else before_txt
 
     if start_epoch is None:
         return None
 
-    title = re.sub(r"^(提醒我|叫我|通知我|的|去|定一个|定个|设一个|设个|加个|添加|安排)", "", title.strip(" ，。！？：:"))
-    title = re.sub(r"(的?闹钟|的?提醒|的?日程)$", "", title).strip(" ，。！？：:")
+    title = re.sub(
+        r"^(帮我|请|麻烦|今天|明天|后天|定一个|定个|设一个|设个|加个|添加|安排|闹钟|提醒我|叫我|通知我|我要|我想|去|的|，|,|\s)+",
+        "",
+        title.strip(" ，。！？：:"),
+    )
+    title = re.sub(r"(，|,|\s)*(的?闹钟|的?提醒我?|提醒我|的?日程|叫我)+$", "", title).strip(" ，。！？：:")
     if not title or len(title) < 2:
         title = "闹钟提醒" if "闹钟" in t else "日程提醒"
 
